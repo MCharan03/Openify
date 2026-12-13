@@ -459,7 +459,6 @@ struct IaMetadataResponse {
 #[derive(Debug, Deserialize)]
 struct IaFile {
     name: String,
-    format: Option<String>,
     length: Option<String>,
 }
 
@@ -660,5 +659,174 @@ impl MusicSource for JellyfinSource {
             external_id,
             self.api_key
         )))
+    }
+}
+
+/// Community-driven Radio Browser API (AGPL-3.0 open registry) for regional live radio
+/// (Kannada, Telugu, Hindi, Tamil, English, Instrumental).
+pub struct RadioBrowserSource {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RbStation {
+    stationuuid: String,
+    name: String,
+    url_resolved: Option<String>,
+    url: String,
+    favicon: Option<String>,
+    country: Option<String>,
+    language: Option<String>,
+    tags: Option<String>,
+    lastcheckok: Option<i32>,
+}
+
+impl RadioBrowserSource {
+    pub fn new() -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("PulseWave/0.3.0 (https://example.com)")
+            .build()
+            .map_err(|e| AppError::Source(format!("Failed to build RadioBrowser client: {e}")))?;
+        Ok(Self {
+            client,
+            base_url: "https://de1.api.radio-browser.info".to_string(),
+        })
+    }
+
+    pub async fn search_by_language(
+        &self,
+        language: &str,
+        limit: usize,
+    ) -> AppResult<Vec<RemoteTrackResult>> {
+        let resp = self
+            .client
+            .get(format!("{}/json/stations/search", self.base_url))
+            .query(&[
+                ("language", language.trim().to_lowercase().as_str()),
+                ("hidebroken", "true"),
+                ("order", "clickcount"),
+                ("reverse", "true"),
+                ("limit", &limit.min(30).to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("RadioBrowser request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "RadioBrowser HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let stations: Vec<RbStation> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid RadioBrowser JSON: {e}")))?;
+
+        Ok(stations
+            .into_iter()
+            .filter(|s| s.lastcheckok.unwrap_or(1) == 1)
+            .map(|s| {
+                let stream = s.url_resolved.filter(|u| !u.is_empty()).unwrap_or(s.url);
+                RemoteTrackResult {
+                    source_kind: SourceKind::RadioBrowser,
+                    external_id: stream.clone(),
+                    title: s.name.trim().to_string(),
+                    artist: s
+                        .country
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "Live Radio".into()),
+                    album: s.language,
+                    duration_ms: 0,
+                    artwork_url: s.favicon.filter(|f| f.starts_with("http")),
+                    stream_url: stream,
+                    genre: s
+                        .tags
+                        .map(|t| t.split(',').take(2).collect::<Vec<_>>().join(", ")),
+                    is_streamable: true,
+                }
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl MusicSource for RadioBrowserSource {
+    fn id(&self) -> &str {
+        "radio-browser"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::RadioBrowser
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // If query matches a regional language, search by language; otherwise search by name
+        let low = trimmed.to_lowercase();
+        if ["kannada", "telugu", "hindi", "tamil", "english"].contains(&low.as_str()) {
+            return self.search_by_language(&low, limit).await;
+        }
+        let resp = self
+            .client
+            .get(format!("{}/json/stations/search", self.base_url))
+            .query(&[
+                ("name", trimmed),
+                ("hidebroken", "true"),
+                ("order", "clickcount"),
+                ("reverse", "true"),
+                ("limit", &limit.min(20).to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("RadioBrowser search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "RadioBrowser HTTP {}",
+                resp.status()
+            )));
+        }
+        let stations: Vec<RbStation> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid RadioBrowser JSON: {e}")))?;
+        Ok(stations
+            .into_iter()
+            .filter(|s| s.lastcheckok.unwrap_or(1) == 1)
+            .map(|s| {
+                let stream = s.url_resolved.filter(|u| !u.is_empty()).unwrap_or(s.url);
+                let _ = s.stationuuid;
+                RemoteTrackResult {
+                    source_kind: SourceKind::RadioBrowser,
+                    external_id: stream.clone(),
+                    title: s.name.trim().to_string(),
+                    artist: s
+                        .country
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "Live Radio".into()),
+                    album: s.language,
+                    duration_ms: 0,
+                    artwork_url: s.favicon.filter(|f| f.starts_with("http")),
+                    stream_url: stream,
+                    genre: s
+                        .tags
+                        .map(|t| t.split(',').take(2).collect::<Vec<_>>().join(", ")),
+                    is_streamable: true,
+                }
+            })
+            .collect())
+    }
+
+    async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
+        if !external_id.starts_with("http://") && !external_id.starts_with("https://") {
+            return Err(AppError::InvalidInput("Invalid radio stream URL".into()));
+        }
+        Ok(AudioStreamInput::RemoteUrl(external_id.to_string()))
     }
 }

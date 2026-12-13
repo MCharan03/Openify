@@ -1,6 +1,6 @@
 use crate::error::AppResult;
 use crate::metadata::ExtractedMetadata;
-use crate::models::{AlbumSummary, ArtistSummary, Playlist, Track};
+use crate::models::{AlbumSummary, ArtistSummary, ListeningStats, Playlist, Track};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
@@ -357,7 +357,14 @@ impl Database {
             .map(|w| {
                 let clean: String = w
                     .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_')
+                    .filter(|c| {
+                        !c.is_whitespace()
+                            && !c.is_control()
+                            && !matches!(
+                                c,
+                                '"' | '*' | '(' | ')' | ':' | '^' | '-' | '+' | '\'' | '\\'
+                            )
+                    })
                     .collect();
                 if clean.is_empty() {
                     String::new()
@@ -664,6 +671,98 @@ impl Database {
             Ok((t, skips))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_recently_added(&self, limit: usize) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {} FROM tracks ORDER BY added_at DESC LIMIT ?1",
+            Self::TRACK_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn prune_missing_local_files(&self) -> AppResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id, file_path FROM tracks WHERE source_kind = 'local'")?;
+        let pairs: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for (id, path) in pairs {
+            if !Path::new(&path).exists() {
+                conn.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn export_playlist_m3u8(&self, playlist_id: i64) -> AppResult<String> {
+        let tracks = self.list_playlist_tracks(playlist_id)?;
+        let mut out = String::from("#EXTM3U\n");
+        for t in tracks {
+            let secs = t.duration_ms / 1000;
+            out.push_str(&format!(
+                "#EXTINF:{secs},{} - {}\n{}\n",
+                t.artist, t.title, t.file_path
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn get_listening_stats(&self) -> AppResult<ListeningStats> {
+        let conn = self.conn.lock().unwrap();
+        let (total_plays, total_listening_ms, liked_count, library_tracks): (i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT COALESCE(SUM(play_count), 0),
+                        COALESCE(SUM(play_count * duration_ms), 0),
+                        COALESCE(SUM(CASE WHEN liked = 1 THEN 1 ELSE 0 END), 0),
+                        COUNT(*)
+                 FROM tracks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+
+        let mut art_stmt = conn.prepare(
+            "SELECT artist, SUM(play_count) AS plays FROM tracks
+             WHERE play_count > 0 GROUP BY artist ORDER BY plays DESC LIMIT 5",
+        )?;
+        let top_artists: Vec<(String, i64)> = art_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut gen_stmt = conn.prepare(
+            "SELECT genre, SUM(play_count) AS plays FROM tracks
+             WHERE play_count > 0 AND genre IS NOT NULL AND genre != ''
+             GROUP BY genre ORDER BY plays DESC LIMIT 5",
+        )?;
+        let top_genres: Vec<(String, i64)> = gen_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let sql = format!(
+            "SELECT {} FROM tracks WHERE play_count > 0 ORDER BY play_count DESC LIMIT 10",
+            Self::TRACK_COLS
+        );
+        let mut tr_stmt = conn.prepare(&sql)?;
+        let top_tracks: Vec<Track> = tr_stmt
+            .query_map([], Self::map_track)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ListeningStats {
+            total_plays,
+            total_listening_ms,
+            liked_count,
+            library_tracks,
+            top_artists,
+            top_genres,
+            top_tracks,
+        })
     }
 }
 

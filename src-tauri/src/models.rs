@@ -9,6 +9,7 @@ pub enum SourceKind {
     OpenSubsonic,
     Jellyfin,
     InternetArchive,
+    RadioBrowser,
 }
 
 impl SourceKind {
@@ -19,6 +20,7 @@ impl SourceKind {
             SourceKind::OpenSubsonic => "opensubsonic",
             SourceKind::Jellyfin => "jellyfin",
             SourceKind::InternetArchive => "internet_archive",
+            SourceKind::RadioBrowser => "radio_browser",
         }
     }
 }
@@ -230,6 +232,17 @@ pub struct AppPreferences {
     pub lyric_offset_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningStats {
+    pub total_plays: i64,
+    pub total_listening_ms: i64,
+    pub liked_count: i64,
+    pub library_tracks: i64,
+    pub top_artists: Vec<(String, i64)>,
+    pub top_genres: Vec<(String, i64)>,
+    pub top_tracks: Vec<Track>,
+}
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {

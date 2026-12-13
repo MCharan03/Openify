@@ -144,7 +144,7 @@ async fn m1_5_audius_streaming_through_native_audio_engine() {
         let mut started = false;
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(50));
-            if *engine.metrics.status.lock().unwrap() == PlaybackStatus::Playing {
+            if engine.metrics.get_status() == PlaybackStatus::Playing {
                 started = true;
                 break;
             }
@@ -159,22 +159,16 @@ async fn m1_5_audius_streaming_through_native_audio_engine() {
         std::thread::sleep(Duration::from_millis(80));
         engine.send(AudioCommand::Pause).unwrap();
         std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            *engine.metrics.status.lock().unwrap(),
-            PlaybackStatus::Paused
-        );
+        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Paused);
 
         engine.send(AudioCommand::Resume).unwrap();
         std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            *engine.metrics.status.lock().unwrap(),
-            PlaybackStatus::Playing
-        );
+        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Playing);
 
         engine.send(AudioCommand::Stop).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(
-            *engine.metrics.status.lock().unwrap(),
+            engine.metrics.get_status(),
             PlaybackStatus::Stopped
         );
     }
@@ -192,8 +186,51 @@ async fn m1_5_audius_streaming_through_native_audio_engine() {
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        *engine.metrics.status.lock().unwrap(),
-        PlaybackStatus::Stopped
+    assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
+}
+
+#[test]
+fn m3_5_progressive_http_stream_over_local_http_server() {
+    use std::io::{Read, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
+
+    let mp3_path = std::env::temp_dir().join("pulsewave_audius_test.mp3");
+    if !mp3_path.exists() {
+        return;
+    }
+    let mp3_bytes = std::fs::read(&mp3_path).unwrap();
+    let total_len = mp3_bytes.len();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(hdr.as_bytes());
+            let _ = sock.write_all(&mp3_bytes);
+        }
+    });
+
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    let url = format!("http://{addr}/stream.mp3");
+    let buffering = Arc::new(AtomicBool::new(false));
+    let buffered = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut stream =
+        pulsewave_lib::audio::stream::ProgressiveHttpStream::open(url, buffering, buffered)
+            .unwrap();
+    println!(
+        "Progressive HTTP prebuffer latency (64 KiB): {:?}",
+        t0.elapsed()
     );
+
+    let mut head = [0u8; 4096];
+    let n = stream.read(&mut head).unwrap();
+    assert!(n > 0);
 }

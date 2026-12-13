@@ -5,7 +5,7 @@ use crate::error::AppResult;
 use crate::indexer::scan_folder;
 use crate::lyrics_meta::{fetch_lyrics_cached, lookup_cover_art_url};
 use crate::models::{
-    AlbumSummary, AppPreferences, ArtistSummary, AudioDeviceInfo, LyricsResult,
+    AlbumSummary, AppPreferences, ArtistSummary, AudioDeviceInfo, ListeningStats, LyricsResult,
     PlaybackStateSnapshot, Playlist, ProviderStatus, RecommendationMix, RemoteArtistResult,
     RemotePlaylistResult, RemoteTrackResult, RepeatMode, ScanSummary, SourceKind, Track,
     UnifiedSearchResults,
@@ -13,7 +13,8 @@ use crate::models::{
 use crate::os_integration::set_windows_autostart;
 use crate::playback::PlaybackController;
 use crate::recommendations::generate_local_mixes;
-use crate::sources::{AudiusSource, InternetArchiveSource, MusicSource};
+use crate::search::intelligent_local_search;
+use crate::sources::{AudiusSource, InternetArchiveSource, MusicSource, RadioBrowserSource};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub artwork_dir: PathBuf,
     pub audius: Arc<AudiusSource>,
     pub internet_archive: Arc<InternetArchiveSource>,
+    pub radio_browser: Arc<RadioBrowserSource>,
 }
 
 #[tauri::command]
@@ -57,7 +59,11 @@ pub fn search_local_tracks(
     query: String,
     limit: Option<usize>,
 ) -> AppResult<Vec<Track>> {
-    state.db.search_tracks(&query, limit.unwrap_or(100))
+    Ok(intelligent_local_search(
+        &state.db,
+        &query,
+        limit.unwrap_or(100),
+    ))
 }
 
 #[tauri::command]
@@ -80,7 +86,7 @@ pub async fn search_unified(
     }
     let _ = state.db.save_search_history(&trimmed);
 
-    let local_tracks = state.db.search_tracks(&trimmed, 60).unwrap_or_default();
+    let local_tracks = intelligent_local_search(&state.db, &trimmed, 60);
 
     let mut statuses = vec![ProviderStatus {
         provider: SourceKind::Local,
@@ -88,7 +94,7 @@ pub async fn search_unified(
         message: format!("{} matches", local_tracks.len()),
     }];
 
-    let (audius_tracks, audius_artists, audius_playlists, ia_tracks) = tokio::join!(
+    let (audius_tracks, audius_artists, audius_playlists, ia_tracks, rb_tracks) = tokio::join!(
         async {
             if include_audius {
                 Some(state.audius.search(&trimmed, 20).await)
@@ -113,6 +119,13 @@ pub async fn search_unified(
         async {
             if include_ia {
                 Some(state.internet_archive.search(&trimmed, 10).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if include_ia {
+                Some(state.radio_browser.search(&trimmed, 8).await)
             } else {
                 None
             }
@@ -158,6 +171,23 @@ pub async fn search_unified(
             }
             Err(e) => statuses.push(ProviderStatus {
                 provider: SourceKind::InternetArchive,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+    if let Some(res) = rb_tracks {
+        match res {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::RadioBrowser,
+                    available: true,
+                    message: format!("{} stations", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::RadioBrowser,
                 available: false,
                 message: e.to_string(),
             }),
@@ -394,6 +424,7 @@ pub async fn resolve_remote_stream_url(
     let input = match source_kind {
         SourceKind::Audius => state.audius.resolve_stream(&external_id).await?,
         SourceKind::InternetArchive => state.internet_archive.resolve_stream(&external_id).await?,
+        SourceKind::RadioBrowser => state.radio_browser.resolve_stream(&external_id).await?,
         _ => return Ok(external_id),
     };
     match input {
@@ -440,19 +471,90 @@ pub fn set_preferences(state: State<'_, AppState>, prefs: AppPreferences) -> App
     state.db.set_setting("preferences", &json)
 }
 
+pub fn validate_artwork_path(artwork_dir: &std::path::Path, path: &str) -> AppResult<PathBuf> {
+    let p = PathBuf::from(path);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(crate::error::AppError::InvalidInput(
+            "Invalid artwork path".into(),
+        ));
+    }
+    let canon_dir = std::fs::canonicalize(artwork_dir)
+        .map_err(|_| crate::error::AppError::NotFound("Artwork directory missing".into()))?;
+    let canon_file = std::fs::canonicalize(&p)
+        .map_err(|_| crate::error::AppError::NotFound("Artwork not found".into()))?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(crate::error::AppError::InvalidInput(
+            "Artwork path outside allowed directory".into(),
+        ));
+    }
+    Ok(canon_file)
+}
+
 #[tauri::command]
 pub fn get_artwork_data_url(state: State<'_, AppState>, path: String) -> AppResult<String> {
     use base64::Engine as _;
-    let p = PathBuf::from(&path);
-    if !p.starts_with(&state.artwork_dir) || !p.exists() {
-        return Err(crate::error::AppError::NotFound("Artwork not found".into()));
-    }
-    let bytes = std::fs::read(&p)?;
-    let mime = if p.extension().and_then(|e| e.to_str()) == Some("png") {
+    let canon_file = validate_artwork_path(&state.artwork_dir, &path)?;
+    let bytes = std::fs::read(&canon_file)?;
+    let mime = if canon_file.extension().and_then(|e| e.to_str()) == Some("png") {
         "image/png"
     } else {
         "image/jpeg"
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(format!("data:{mime};base64,{b64}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn artwork_path_blocks_traversal() {
+        let dir = tempdir().unwrap();
+        let art_dir = dir.path().join("artwork");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+
+        let traversal = art_dir.join("..").join("secret.txt");
+        assert!(validate_artwork_path(&art_dir, &traversal.to_string_lossy()).is_err());
+
+        let valid = art_dir.join("cover.jpg");
+        std::fs::write(&valid, b"jpg").unwrap();
+        assert!(validate_artwork_path(&art_dir, &valid.to_string_lossy()).is_ok());
+    }
+}
+
+#[tauri::command]
+pub async fn get_regional_radio(
+    state: State<'_, AppState>,
+    language: String,
+) -> AppResult<Vec<RemoteTrackResult>> {
+    state.radio_browser.search_by_language(&language, 16).await
+}
+
+#[tauri::command]
+pub fn get_listening_stats(state: State<'_, AppState>) -> AppResult<ListeningStats> {
+    state.db.get_listening_stats()
+}
+
+#[tauri::command]
+pub fn list_recently_added(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<Track>> {
+    state.db.list_recently_added(limit.unwrap_or(30))
+}
+
+#[tauri::command]
+pub fn prune_missing_files(state: State<'_, AppState>) -> AppResult<usize> {
+    state.db.prune_missing_local_files()
+}
+
+#[tauri::command]
+pub fn export_playlist_m3u8(state: State<'_, AppState>, playlist_id: i64) -> AppResult<String> {
+    state.db.export_playlist_m3u8(playlist_id)
 }

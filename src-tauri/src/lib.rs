@@ -9,16 +9,18 @@ pub mod models;
 pub mod os_integration;
 pub mod playback;
 pub mod recommendations;
+pub mod search;
 pub mod sources;
 
 use audio::dsp::EqConfig;
 use commands::AppState;
 use db::Database;
+use indexer::spawn_folder_watcher;
 use models::AppPreferences;
 use os_integration::SmtcBridge;
 use playback::PlaybackController;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sources::{AudiusSource, InternetArchiveSource};
+use sources::{AudiusSource, InternetArchiveSource, RadioBrowserSource};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -44,6 +46,12 @@ pub fn run() {
             let internet_archive = Arc::new(
                 InternetArchiveSource::new().expect("Failed to init InternetArchiveSource"),
             );
+            let radio_browser =
+                Arc::new(RadioBrowserSource::new().expect("Failed to init RadioBrowserSource"));
+
+            if let Ok(folders) = db.list_watched_folders() {
+                spawn_folder_watcher(Arc::clone(&db), artwork_dir.clone(), folders);
+            }
 
             // Restore saved volume and DSP config
             if let Ok(Some(vol_s)) = db.get_setting("volume") {
@@ -140,6 +148,7 @@ pub fn run() {
                 artwork_dir,
                 audius,
                 internet_archive,
+                radio_browser,
             });
 
             Ok(())
@@ -209,6 +218,11 @@ pub fn run() {
             commands::get_preferences,
             commands::set_preferences,
             commands::get_artwork_data_url,
+            commands::get_regional_radio,
+            commands::get_listening_stats,
+            commands::list_recently_added,
+            commands::prune_missing_files,
+            commands::export_playlist_m3u8,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PulseWave");

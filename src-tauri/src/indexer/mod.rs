@@ -77,6 +77,49 @@ pub fn scan_folder(db: &Database, folder: &Path, artwork_dir: &Path) -> AppResul
     Ok(summary)
 }
 
+/// Spawns a non-blocking `notify` filesystem watcher for automatic incremental library updates.
+pub fn spawn_folder_watcher(
+    db: std::sync::Arc<Database>,
+    artwork_dir: std::path::PathBuf,
+    folders: Vec<String>,
+) {
+    if folders.is_empty() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("pulsewave-fs-watch".into())
+        .spawn(move || {
+            use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+            let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+            let Ok(mut watcher) = RecommendedWatcher::new(tx, Config::default()) else {
+                return;
+            };
+            for f in &folders {
+                let p = Path::new(f);
+                if p.exists() {
+                    let _ = watcher.watch(p, RecursiveMode::Recursive);
+                }
+            }
+            for res in rx.into_iter().flatten() {
+                for p in res.paths {
+                    if p.is_file() && is_supported_audio_file(&p) {
+                        if let Ok(meta) = extract_metadata(&p, &artwork_dir) {
+                            let path_str = p.to_string_lossy().to_string();
+                            let mod_at = std::fs::metadata(&p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            let _ = db.upsert_local_track(&path_str, &meta, mod_at);
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

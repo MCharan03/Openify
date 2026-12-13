@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import {
+  BarChart3,
   Flame,
   FolderPlus,
   Globe,
@@ -10,6 +11,7 @@ import {
   Music2,
   Pause,
   Play,
+  Radio,
   Search as SearchIcon,
   Sparkles,
   Sun,
@@ -30,6 +32,7 @@ import type {
   ArtistSummary,
   AudioDeviceInfo,
   EqConfig,
+  ListeningStats,
   LyricsResult,
   PlaybackStateSnapshot,
   Playlist,
@@ -50,6 +53,8 @@ const DEFAULT_EQ: EqConfig = {
   normalizeVolume: false,
   playbackSpeed: 1.0,
   crossfadeMs: 0,
+  balance: 0,
+  mono: false,
 };
 
 const INITIAL_PLAYBACK: PlaybackStateSnapshot = {
@@ -80,6 +85,7 @@ const DEFAULT_PREFS: AppPreferences = {
 };
 
 const TRENDING_GENRES = ['All', 'Electronic', 'Hip-Hop/Rap', 'Rock', 'Pop', 'Ambient', 'Lo-Fi'];
+const REGIONAL_LANGS = ['Kannada', 'Telugu', 'Hindi', 'Tamil', 'English'];
 
 export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -104,6 +110,9 @@ export function App() {
 
   const [trendingGenre, setTrendingGenre] = useState('All');
   const [trendingTracks, setTrendingTracks] = useState<RemoteTrackResult[]>([]);
+  const [regionalLang, setRegionalLang] = useState('Kannada');
+  const [regionalStations, setRegionalStations] = useState<RemoteTrackResult[]>([]);
+  const [listeningStats, setListeningStats] = useState<ListeningStats | null>(null);
   const [remoteArtist, setRemoteArtist] = useState<RemoteArtistResult | null>(null);
   const [remoteArtistTracks, setRemoteArtistTracks] = useState<RemoteTrackResult[]>([]);
 
@@ -218,11 +227,22 @@ export function App() {
     }
     if (nav.kind === 'explore' && isTauriRuntime()) {
       setLoading(true);
-      musicApi
-        .getAudiusTrending(trendingGenre === 'All' ? undefined : trendingGenre, 24, 0)
-        .then(setTrendingTracks)
-        .catch((e) => setErrorMsg(String(e)))
+      Promise.all([
+        musicApi
+          .getAudiusTrending(trendingGenre === 'All' ? undefined : trendingGenre, 20, 0)
+          .catch(() => [] as RemoteTrackResult[]),
+        musicApi
+          .getRegionalRadio(regionalLang)
+          .catch(() => [] as RemoteTrackResult[]),
+      ])
+        .then(([tr, rb]) => {
+          setTrendingTracks(tr);
+          setRegionalStations(rb);
+        })
         .finally(() => setLoading(false));
+    }
+    if (nav.kind === 'stats' && isTauriRuntime()) {
+      musicApi.getListeningStats().then(setListeningStats).catch((e) => setErrorMsg(String(e)));
     }
     if (nav.kind === 'remote_artist' && isTauriRuntime()) {
       setLoading(true);
@@ -235,7 +255,7 @@ export function App() {
         .catch((e) => setErrorMsg(String(e)))
         .finally(() => setLoading(false));
     }
-  }, [nav, trendingGenre]);
+  }, [nav, trendingGenre, regionalLang]);
 
   // Unified debounced search
   useEffect(() => {
@@ -434,11 +454,16 @@ export function App() {
   }
 
   const isLight = prefs.theme === 'light';
+  const isAmoled = prefs.theme === 'amoled';
 
   return (
     <div
       className={`h-screen w-screen flex flex-col ${
-        isLight ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-950 text-zinc-100'
+        isLight
+          ? 'bg-zinc-100 text-zinc-900'
+          : isAmoled
+            ? 'bg-black text-zinc-100'
+            : 'bg-zinc-950 text-zinc-100'
       }`}
     >
       <div className="flex-1 flex min-h-0">
@@ -476,13 +501,16 @@ export function App() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() =>
-                      updatePrefs({ ...prefs, theme: isLight ? 'dark' : 'light' })
-                    }
-                    title="Toggle theme"
-                    className="p-2 rounded-lg bg-zinc-900/80 text-zinc-300 hover:text-white border border-zinc-800"
+                    onClick={() => {
+                      const order: AppPreferences['theme'][] = ['dark', 'amoled', 'light'];
+                      const next = order[(order.indexOf(prefs.theme) + 1) % order.length];
+                      updatePrefs({ ...prefs, theme: next });
+                    }}
+                    title={`Theme: ${prefs.theme} (click to cycle)`}
+                    className="px-2.5 py-2 rounded-lg bg-zinc-900/80 text-zinc-300 hover:text-white border border-zinc-800 inline-flex items-center gap-1.5 text-xs capitalize"
                   >
-                    {isLight ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+                    {isLight ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                    <span>{prefs.theme}</span>
                   </button>
                   <button
                     onClick={handleAddFolder}
@@ -636,6 +664,52 @@ export function App() {
                   ))}
                 </div>
               )}
+
+              <section className="pt-4 border-t border-zinc-800/70 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Radio className="w-5 h-5 text-cyan-400" />
+                    <h2 className="text-lg font-bold">Regional Live Radio (Radio Browser)</h2>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {REGIONAL_LANGS.map((lang) => (
+                      <button
+                        key={lang}
+                        onClick={() => setRegionalLang(lang)}
+                        className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                          regionalLang === lang
+                            ? 'bg-cyan-500 text-zinc-950'
+                            : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                        }`}
+                      >
+                        {lang}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {regionalStations.map((st) => (
+                    <div
+                      key={st.externalId}
+                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium truncate">{st.title}</div>
+                        <div className="text-xs text-zinc-400 truncate">
+                          {st.artist} • {st.album ?? regionalLang} • LIVE
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handlePlayRemote(st)}
+                        className="p-2 rounded-full bg-cyan-500 text-zinc-950 hover:bg-cyan-400 shrink-0"
+                        aria-label={`Play ${st.title}`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
             </div>
           )}
 
@@ -908,6 +982,52 @@ export function App() {
                   ))}
                 </div>
               )}
+
+              <section className="pt-4 border-t border-zinc-800/70 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Radio className="w-5 h-5 text-cyan-400" />
+                    <h2 className="text-lg font-bold">Regional Live Radio (Radio Browser)</h2>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {REGIONAL_LANGS.map((lang) => (
+                      <button
+                        key={lang}
+                        onClick={() => setRegionalLang(lang)}
+                        className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                          regionalLang === lang
+                            ? 'bg-cyan-500 text-zinc-950'
+                            : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                        }`}
+                      >
+                        {lang}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {regionalStations.map((st) => (
+                    <div
+                      key={st.externalId}
+                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium truncate">{st.title}</div>
+                        <div className="text-xs text-zinc-400 truncate">
+                          {st.artist} • {st.album ?? regionalLang} • LIVE
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handlePlayRemote(st)}
+                        className="p-2 rounded-full bg-cyan-500 text-zinc-950 hover:bg-cyan-400 shrink-0"
+                        aria-label={`Play ${st.title}`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
             </div>
           )}
 
@@ -999,6 +1119,61 @@ export function App() {
                 onToggleLike={handleToggleLike}
                 onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
               />
+            </div>
+          )}
+
+          {nav.kind === 'stats' && (
+            <div className="space-y-6">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="w-5 h-5 text-emerald-400" />
+                <h1 className="text-2xl font-bold">Listening Statistics</h1>
+              </div>
+              {!listeningStats ? (
+                <p className="text-sm text-zinc-400">
+                  Play tracks in your local library to build real listening analytics.
+                </p>
+              ) : (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
+                      <div className="text-xs text-zinc-400">Total Plays</div>
+                      <div className="text-2xl font-bold mt-1">{listeningStats.totalPlays}</div>
+                    </div>
+                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
+                      <div className="text-xs text-zinc-400">Listening Time</div>
+                      <div className="text-2xl font-bold mt-1">
+                        {Math.round(listeningStats.totalListeningMs / 60000)} min
+                      </div>
+                    </div>
+                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
+                      <div className="text-xs text-zinc-400">Liked Tracks</div>
+                      <div className="text-2xl font-bold mt-1">{listeningStats.likedCount}</div>
+                    </div>
+                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
+                      <div className="text-xs text-zinc-400">Library Size</div>
+                      <div className="text-2xl font-bold mt-1">{listeningStats.libraryTracks}</div>
+                    </div>
+                  </div>
+                  {listeningStats.topArtists.length > 0 && (
+                    <section>
+                      <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                        Top Artists
+                      </h2>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {listeningStats.topArtists.map(([artist, plays]) => (
+                          <div
+                            key={artist}
+                            className="p-3 rounded-lg bg-zinc-900/60 border border-zinc-800 flex justify-between"
+                          >
+                            <span className="text-sm font-medium truncate">{artist}</span>
+                            <span className="text-xs text-emerald-400">{plays} plays</span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

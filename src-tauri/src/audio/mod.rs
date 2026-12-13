@@ -11,7 +11,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use rubato::{FftFixedInOut, Resampler};
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use symphonia::core::audio::SampleBuffer;
@@ -38,7 +38,7 @@ pub enum AudioCommand {
 }
 
 pub struct SharedAudioMetrics {
-    pub status: Mutex<PlaybackStatus>,
+    status_code: AtomicU8,
     pub position_ms: AtomicU64,
     pub duration_ms: AtomicU64,
     pub volume_bits: AtomicU32,
@@ -55,7 +55,7 @@ pub struct SharedAudioMetrics {
 impl SharedAudioMetrics {
     pub fn new() -> Self {
         Self {
-            status: Mutex::new(PlaybackStatus::Stopped),
+            status_code: AtomicU8::new(0),
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             volume_bits: AtomicU32::new(0.8_f32.to_bits()),
@@ -68,6 +68,23 @@ impl SharedAudioMetrics {
             spectrum: Mutex::new([0u8; 16]),
             dsp_config: Mutex::new(EqConfig::default()),
         }
+    }
+
+    pub fn get_status(&self) -> PlaybackStatus {
+        match self.status_code.load(Ordering::Acquire) {
+            1 => PlaybackStatus::Playing,
+            2 => PlaybackStatus::Paused,
+            _ => PlaybackStatus::Stopped,
+        }
+    }
+
+    pub fn set_status(&self, status: PlaybackStatus) {
+        let code = match status {
+            PlaybackStatus::Stopped => 0,
+            PlaybackStatus::Playing => 1,
+            PlaybackStatus::Paused => 2,
+        };
+        self.status_code.store(code, Ordering::Release);
     }
 
     pub fn volume(&self) -> f32 {
@@ -180,10 +197,6 @@ type OpenedDecoder = (
 struct RubatoState {
     resampler: FftFixedInOut<f32>,
     in_buf: Vec<Vec<f32>>,
-    src_sr: u32,
-    dst_sr: u32,
-    speed: f32,
-    channels: usize,
 }
 
 impl RubatoState {
@@ -196,14 +209,7 @@ impl RubatoState {
         let resampler =
             FftFixedInOut::<f32>::new(effective_in, out_sr, 1024, channels.max(1)).ok()?;
         let in_buf = vec![Vec::with_capacity(2048); channels.max(1)];
-        Some(Self {
-            resampler,
-            in_buf,
-            src_sr,
-            dst_sr,
-            speed,
-            channels: channels.max(1),
-        })
+        Some(Self { resampler, in_buf })
     }
 }
 
@@ -222,7 +228,7 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
     let mut samples_played: u64 = 0;
 
     loop {
-        let cmd_opt = if *metrics.status.lock().unwrap() == PlaybackStatus::Playing {
+        let cmd_opt = if metrics.get_status() == PlaybackStatus::Playing {
             rx.try_recv().ok()
         } else {
             rx.recv().ok()
@@ -239,18 +245,18 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                     active_decoder = None;
                     draining_eof = false;
                     rubato_state = None;
-                    *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
+                    metrics.set_status(PlaybackStatus::Stopped);
                     metrics.buffering.store(false, Ordering::Relaxed);
                     metrics.position_ms.store(0, Ordering::Relaxed);
                     *metrics.spectrum.lock().unwrap() = [0u8; 16];
                     samples_played = 0;
                 }
                 AudioCommand::Pause => {
-                    *metrics.status.lock().unwrap() = PlaybackStatus::Paused;
+                    metrics.set_status(PlaybackStatus::Paused);
                 }
                 AudioCommand::Resume => {
                     if active_decoder.is_some() || draining_eof {
-                        *metrics.status.lock().unwrap() = PlaybackStatus::Playing;
+                        metrics.set_status(PlaybackStatus::Playing);
                     }
                 }
                 AudioCommand::UpdateDsp(new_cfg) => {
@@ -327,20 +333,20 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                                 );
                             }
                             active_decoder = Some((format, decoder, track_id, sr, ch));
-                            *metrics.status.lock().unwrap() = PlaybackStatus::Playing;
+                            metrics.set_status(PlaybackStatus::Playing);
                         }
                         Err(e) => {
                             *metrics.last_error.lock().unwrap() = Some(e.to_string());
                             active_decoder = None;
                             metrics.buffering.store(false, Ordering::Relaxed);
-                            *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
+                            metrics.set_status(PlaybackStatus::Stopped);
                         }
                     }
                 }
             }
         }
 
-        if *metrics.status.lock().unwrap() == PlaybackStatus::Playing {
+        if metrics.get_status() == PlaybackStatus::Playing {
             if let (
                 Some((ref mut format, ref mut decoder, track_id, src_sr, src_ch)),
                 Some((_, ref mut prod, dst_sr, dst_ch)),
@@ -402,7 +408,7 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                 if empty {
                     draining_eof = false;
                     metrics.track_finished.store(true, Ordering::Relaxed);
-                    *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
+                    metrics.set_status(PlaybackStatus::Stopped);
                     *metrics.spectrum.lock().unwrap() = [0u8; 16];
                 } else {
                     thread::sleep(std::time::Duration::from_millis(10));
@@ -444,7 +450,7 @@ fn build_cpal_pipeline(
         .build_output_stream(
             &config.into(),
             move |data: &mut [f32], _| {
-                let is_playing = *cb_metrics.status.lock().unwrap() == PlaybackStatus::Playing;
+                let is_playing = cb_metrics.get_status() == PlaybackStatus::Playing;
                 let vol = if cb_metrics.muted.load(Ordering::Relaxed) {
                     0.0
                 } else {

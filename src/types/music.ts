@@ -1,4 +1,10 @@
-export type SourceKind = 'local' | 'audius' | 'opensubsonic' | 'jellyfin' | 'internet_archive';
+export type SourceKind =
+  | 'local'
+  | 'audius'
+  | 'opensubsonic'
+  | 'jellyfin'
+  | 'internet_archive'
+  | 'radio_browser';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 
@@ -13,6 +19,8 @@ export interface EqConfig {
   normalizeVolume: boolean;
   playbackSpeed: number;
   crossfadeMs: number;
+  balance: number;
+  mono: boolean;
 }
 
 export interface Track {
@@ -167,9 +175,19 @@ export interface LyricsResult {
 }
 
 export interface AppPreferences {
-  theme: 'dark' | 'light';
+  theme: 'dark' | 'light' | 'amoled';
   closeToTray: boolean;
   destroyWebviewOnTray: boolean;
   autostartWindows: boolean;
   lyricOffsetMs: number;
+}
+
+export interface ListeningStats {
+  totalPlays: number;
+  totalListeningMs: number;
+  likedCount: number;
+  libraryTracks: number;
+  topArtists: [string, number][];
+  topGenres: [string, number][];
+  topTracks: Track[];
 }

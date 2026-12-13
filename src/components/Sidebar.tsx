@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   Clock,
   Compass,
   Flame,
@@ -21,6 +22,7 @@ export type NavSection =
   | { kind: 'library' }
   | { kind: 'recent' }
   | { kind: 'liked' }
+  | { kind: 'stats' }
   | { kind: 'settings' }
   | { kind: 'playlist'; id: number; name: string }
   | { kind: 'album'; album: string; artist: string }
@@ -51,6 +53,7 @@ export function Sidebar({
     { kind: 'library', label: 'Your Library', icon: Library },
     { kind: 'recent', label: 'Recently Played', icon: Clock },
     { kind: 'liked', label: 'Liked Songs', icon: Heart },
+    { kind: 'stats', label: 'Listening Stats', icon: BarChart3 },
   ];
 
   return (

@@ -16,6 +16,8 @@ pub struct EqConfig {
     pub normalize_volume: bool,
     pub playback_speed: f32,
     pub crossfade_ms: u32,
+    pub balance: f32,
+    pub mono: bool,
 }
 
 impl Default for EqConfig {
@@ -29,6 +31,8 @@ impl Default for EqConfig {
             normalize_volume: false,
             playback_speed: 1.0,
             crossfade_ms: 0,
+            balance: 0.0,
+            mono: false,
         }
     }
 }
@@ -117,6 +121,7 @@ pub struct DspProcessor {
     enabled: bool,
     normalize: bool,
     rms_env: f32,
+    balance: f32,
 }
 
 impl DspProcessor {
@@ -129,6 +134,7 @@ impl DspProcessor {
             enabled: false,
             normalize: false,
             rms_env: 0.1,
+            balance: 0.0,
         };
         p.update_config(&EqConfig::default());
         p
@@ -143,6 +149,7 @@ impl DspProcessor {
     pub fn update_config(&mut self, cfg: &EqConfig) {
         self.enabled = cfg.enabled;
         self.normalize = cfg.normalize_volume;
+        self.balance = cfg.balance.clamp(-1.0, 1.0);
         self.preamp_linear = 10.0_f32.powf(cfg.preamp_db.clamp(-12.0, 12.0) / 20.0);
         for (i, &freq) in EQ_FREQUENCIES.iter().enumerate() {
             let mut gain = cfg.bands_db[i].clamp(-12.0, 12.0);
@@ -175,6 +182,12 @@ impl DspProcessor {
             let target_rms = 0.18_f32;
             let norm_gain = (target_rms / rms).clamp(0.4, 2.2);
             sample *= norm_gain;
+        }
+        // Stereo balance attenuation
+        if ch == 0 && self.balance > 0.0 {
+            sample *= 1.0 - self.balance;
+        } else if ch == 1 && self.balance < 0.0 {
+            sample *= 1.0 + self.balance;
         }
         // Soft clipping prevention
         if sample > 0.98 {

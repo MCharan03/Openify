@@ -5,6 +5,7 @@ import type {
   ArtistSummary,
   AudioDeviceInfo,
   EqConfig,
+  ListeningStats,
   LyricsResult,
   PlaybackStateSnapshot,
   Playlist,
@@ -114,6 +115,14 @@ export const musicApi = {
 
   getPreferences: () => invoke<AppPreferences>('get_preferences'),
   setPreferences: (prefs: AppPreferences) => invoke<void>('set_preferences', { prefs }),
+
+  getRegionalRadio: (language: string) =>
+    invoke<RemoteTrackResult[]>('get_regional_radio', { language }),
+  getListeningStats: () => invoke<ListeningStats>('get_listening_stats'),
+  listRecentlyAdded: (limit = 30) => invoke<Track[]>('list_recently_added', { limit }),
+  pruneMissingFiles: () => invoke<number>('prune_missing_files'),
+  exportPlaylistM3u8: (playlistId: number) =>
+    invoke<string>('export_playlist_m3u8', { playlistId }),
 };
 
 type boolLike = boolean;

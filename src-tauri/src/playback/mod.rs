@@ -172,7 +172,7 @@ impl PlaybackController {
         let queue = self.queue.lock().unwrap().clone();
         let queue_index = *self.queue_index.lock().unwrap();
         let current_track = queue_index.and_then(|i| queue.get(i).cloned());
-        let status = *self.engine.metrics.status.lock().unwrap();
+        let status = self.engine.metrics.get_status();
 
         PlaybackStateSnapshot {
             status,
