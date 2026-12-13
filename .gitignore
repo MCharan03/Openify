@@ -1,0 +1,28 @@
+# Rust / Cargo / Tauri
+target/
+src-tauri/target/
+Cargo.lock
+*.pdb
+
+# Node / Vite / React
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# SQLite / Runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

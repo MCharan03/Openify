@@ -1,0 +1,606 @@
+use crate::error::AppResult;
+use crate::metadata::ExtractedMetadata;
+use crate::models::{AlbumSummary, ArtistSummary, Playlist, Track};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn migrate(&self) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );",
+        )?;
+
+        let current: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+
+        if current < 1 {
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_kind TEXT NOT NULL DEFAULT 'local',
+                    external_id TEXT,
+                    file_path TEXT NOT NULL UNIQUE,
+                    file_hash TEXT,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL,
+                    album_artist TEXT,
+                    genre TEXT,
+                    year INTEGER,
+                    track_number INTEGER,
+                    disc_number INTEGER,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    sample_rate INTEGER,
+                    bitrate INTEGER,
+                    codec TEXT,
+                    artwork_path TEXT,
+                    liked INTEGER NOT NULL DEFAULT 0,
+                    play_count INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_tracks_hash ON tracks(file_hash);
+                CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+                CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+                    title,
+                    artist,
+                    album,
+                    genre,
+                    content='tracks',
+                    content_rowid='id'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+                    INSERT INTO tracks_fts(rowid, title, artist, album, genre)
+                    VALUES (new.id, new.title, new.artist, new.album, COALESCE(new.genre, ''));
+                END;
+                CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+                    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, genre)
+                    VALUES ('delete', old.id, old.title, old.artist, old.album, COALESCE(old.genre, ''));
+                END;
+                CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+                    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album, genre)
+                    VALUES ('delete', old.id, old.title, old.artist, old.album, COALESCE(old.genre, ''));
+                    INSERT INTO tracks_fts(rowid, title, artist, album, genre)
+                    VALUES (new.id, new.title, new.artist, new.album, COALESCE(new.genre, ''));
+                END;
+
+                CREATE TABLE IF NOT EXISTS playlists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS playlist_tracks (
+                    playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (playlist_id, track_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS play_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    played_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS watched_folders (
+                    path TEXT PRIMARY KEY,
+                    last_scanned_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                INSERT INTO schema_migrations(version, applied_at) VALUES (1, strftime('%s','now'));
+                COMMIT;",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn add_watched_folder(&self, folder: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO watched_folders(path, last_scanned_at) VALUES(?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET last_scanned_at = excluded.last_scanned_at",
+            params![folder, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_watched_folders(&self) -> AppResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT path FROM watched_folders ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Upserts a local track; returns `(added, updated, skipped_duplicate)`.
+    pub fn upsert_local_track(
+        &self,
+        file_path: &str,
+        meta: &ExtractedMetadata,
+        modified_at: i64,
+    ) -> AppResult<(bool, bool, bool)> {
+        let conn = self.conn.lock().unwrap();
+
+        // Check if exact path already exists
+        let existing: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, modified_at FROM tracks WHERE file_path = ?1",
+                params![file_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((id, prev_mod)) = existing {
+            if prev_mod == modified_at {
+                return Ok((false, false, false));
+            }
+            conn.execute(
+                "UPDATE tracks SET
+                    file_hash = ?1, title = ?2, artist = ?3, album = ?4,
+                    album_artist = ?5, genre = ?6, year = ?7,
+                    track_number = ?8, disc_number = ?9, duration_ms = ?10,
+                    sample_rate = ?11, bitrate = ?12, codec = ?13,
+                    artwork_path = ?14, modified_at = ?15
+                 WHERE id = ?16",
+                params![
+                    meta.file_hash,
+                    meta.title,
+                    meta.artist,
+                    meta.album,
+                    meta.album_artist,
+                    meta.genre,
+                    meta.year,
+                    meta.track_number,
+                    meta.disc_number,
+                    meta.duration_ms as i64,
+                    meta.sample_rate,
+                    meta.bitrate,
+                    meta.codec,
+                    meta.artwork_path,
+                    modified_at,
+                    id,
+                ],
+            )?;
+            return Ok((false, true, false));
+        }
+
+        // Duplicate detection: identical content hash at a different file path
+        let dup_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM tracks WHERE file_hash = ?1 LIMIT 1",
+                params![meta.file_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if dup_id.is_some() {
+            return Ok((false, false, true));
+        }
+
+        conn.execute(
+            "INSERT INTO tracks (
+                source_kind, file_path, file_hash, title, artist, album,
+                album_artist, genre, year, track_number, disc_number,
+                duration_ms, sample_rate, bitrate, codec, artwork_path,
+                added_at, modified_at
+            ) VALUES ('local', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                file_path,
+                meta.file_hash,
+                meta.title,
+                meta.artist,
+                meta.album,
+                meta.album_artist,
+                meta.genre,
+                meta.year,
+                meta.track_number,
+                meta.disc_number,
+                meta.duration_ms as i64,
+                meta.sample_rate,
+                meta.bitrate,
+                meta.codec,
+                meta.artwork_path,
+                now_epoch(),
+                modified_at,
+            ],
+        )?;
+
+        Ok((true, false, false))
+    }
+
+    fn map_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+        Ok(Track {
+            id: row.get(0)?,
+            source_kind: row.get(1)?,
+            external_id: row.get(2)?,
+            file_path: row.get(3)?,
+            file_hash: row.get(4)?,
+            title: row.get(5)?,
+            artist: row.get(6)?,
+            album: row.get(7)?,
+            album_artist: row.get(8)?,
+            genre: row.get(9)?,
+            year: row.get(10)?,
+            track_number: row.get(11)?,
+            disc_number: row.get(12)?,
+            duration_ms: row.get::<_, i64>(13)? as u64,
+            sample_rate: row.get(14)?,
+            bitrate: row.get(15)?,
+            codec: row.get(16)?,
+            artwork_path: row.get(17)?,
+            liked: row.get::<_, i64>(18)? != 0,
+            play_count: row.get(19)?,
+            added_at: row.get(20)?,
+            modified_at: row.get(21)?,
+        })
+    }
+
+    const TRACK_COLS: &'static str = "id, source_kind, external_id, file_path, file_hash, title, artist, album, album_artist, genre, year, track_number, disc_number, duration_ms, sample_rate, bitrate, codec, artwork_path, liked, play_count, added_at, modified_at";
+
+    pub fn list_tracks(&self, limit: usize, offset: usize) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {} FROM tracks ORDER BY artist, album, COALESCE(disc_number, 1), COALESCE(track_number, 0), title LIMIT ?1 OFFSET ?2",
+            Self::TRACK_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64, offset as i64], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_track(&self, id: i64) -> AppResult<Option<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT {} FROM tracks WHERE id = ?1", Self::TRACK_COLS);
+        Ok(conn
+            .query_row(&sql, params![id], Self::map_track)
+            .optional()?)
+    }
+
+    pub fn search_tracks(&self, query: &str, limit: usize) -> AppResult<Vec<Track>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list_tracks(limit, 0);
+        }
+        // Escape FTS5 special characters and append prefix wildcard
+        let sanitized: String = trimmed
+            .split_whitespace()
+            .map(|w| {
+                let clean: String = w
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if clean.is_empty() {
+                    String::new()
+                } else {
+                    format!("{clean}*")
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if sanitized.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT t.{} FROM tracks t
+             JOIN tracks_fts f ON t.id = f.rowid
+             WHERE tracks_fts MATCH ?1
+             ORDER BY bm25(tracks_fts)
+             LIMIT ?2",
+            Self::TRACK_COLS.replace(", ", ", t.")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![sanitized, limit as i64], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_albums(&self) -> AppResult<Vec<AlbumSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT album, COALESCE(album_artist, artist) AS grp_artist, MAX(year), COUNT(*), SUM(duration_ms), MAX(artwork_path)
+             FROM tracks
+             GROUP BY album, grp_artist
+             ORDER BY album",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AlbumSummary {
+                album: r.get(0)?,
+                artist: r.get(1)?,
+                year: r.get(2)?,
+                track_count: r.get(3)?,
+                duration_ms: r.get(4)?,
+                artwork_path: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_artists(&self) -> AppResult<Vec<ArtistSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT artist, COUNT(DISTINCT album), COUNT(*), MAX(artwork_path)
+             FROM tracks
+             GROUP BY artist
+             ORDER BY artist",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ArtistSummary {
+                artist: r.get(0)?,
+                album_count: r.get(1)?,
+                track_count: r.get(2)?,
+                artwork_path: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_liked_tracks(&self) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {} FROM tracks WHERE liked = 1 ORDER BY added_at DESC",
+            Self::TRACK_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn toggle_like(&self, track_id: i64) -> AppResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET liked = CASE WHEN liked = 1 THEN 0 ELSE 1 END WHERE id = ?1",
+            params![track_id],
+        )?;
+        let liked: i64 = conn.query_row(
+            "SELECT liked FROM tracks WHERE id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )?;
+        Ok(liked != 0)
+    }
+
+    pub fn record_play(&self, track_id: i64) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
+            params![track_id],
+        )?;
+        conn.execute(
+            "INSERT INTO play_history(track_id, played_at) VALUES (?1, ?2)",
+            params![track_id, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recently_played(&self, limit: usize) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT t.{} FROM tracks t
+             JOIN (
+                SELECT track_id, MAX(played_at) AS last_played
+                FROM play_history
+                GROUP BY track_id
+             ) h ON t.id = h.track_id
+             ORDER BY h.last_played DESC
+             LIMIT ?1",
+            Self::TRACK_COLS.replace(", ", ", t.")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_playlist(&self, name: &str, description: Option<&str>) -> AppResult<Playlist> {
+        let conn = self.conn.lock().unwrap();
+        let created = now_epoch();
+        conn.execute(
+            "INSERT INTO playlists(name, description, created_at) VALUES (?1, ?2, ?3)",
+            params![name.trim(), description, created],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Playlist {
+            id,
+            name: name.trim().to_string(),
+            description: description.map(|s| s.to_string()),
+            track_count: 0,
+            created_at: created,
+        })
+    }
+
+    pub fn list_playlists(&self) -> AppResult<Vec<Playlist>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.description, COUNT(pt.track_id), p.created_at
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON p.id = pt.playlist_id
+             GROUP BY p.id
+             ORDER BY p.created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Playlist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                track_count: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let next_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, next_pos],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: i64, track_id: i64) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_playlist_tracks(&self, playlist_id: i64) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT t.{} FROM tracks t
+             JOIN playlist_tracks pt ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC",
+            Self::TRACK_COLS.replace(", ", ", t.")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![playlist_id], Self::map_track)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meta(hash: &str, title: &str) -> ExtractedMetadata {
+        ExtractedMetadata {
+            title: title.into(),
+            artist: "Test Artist".into(),
+            album: "Test Album".into(),
+            album_artist: None,
+            genre: Some("Electronic".into()),
+            year: Some(2025),
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: 180_000,
+            sample_rate: Some(44_100),
+            bitrate: Some(320),
+            codec: Some("FLAC".into()),
+            artwork_path: None,
+            file_hash: hash.into(),
+        }
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        assert_eq!(db.list_tracks(10, 0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn upsert_deduplicates_identical_hash() {
+        let db = Database::open_in_memory().unwrap();
+        let meta = sample_meta("abc123", "Track One");
+        assert_eq!(
+            db.upsert_local_track("C:\\music\\1.flac", &meta, 100)
+                .unwrap(),
+            (true, false, false)
+        );
+        assert_eq!(
+            db.upsert_local_track("C:\\music\\copy.flac", &meta, 100)
+                .unwrap(),
+            (false, false, true)
+        );
+        assert_eq!(db.list_tracks(10, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fts5_search_and_playlist_crud() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_local_track(
+            "C:\\music\\a.flac",
+            &sample_meta("h1", "Midnight Horizon"),
+            100,
+        )
+        .unwrap();
+        db.upsert_local_track("C:\\music\\b.flac", &sample_meta("h2", "Solar Drift"), 100)
+            .unwrap();
+
+        let hits = db.search_tracks("Mid", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Midnight Horizon");
+
+        let pl = db.create_playlist("Chill Mix", Some("Late night")).unwrap();
+        db.add_track_to_playlist(pl.id, hits[0].id).unwrap();
+        assert_eq!(db.list_playlist_tracks(pl.id).unwrap().len(), 1);
+
+        db.toggle_like(hits[0].id).unwrap();
+        assert_eq!(db.list_liked_tracks().unwrap().len(), 1);
+    }
+}

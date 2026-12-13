@@ -1,0 +1,145 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Local,
+    Audius,
+    OpenSubsonic,
+    Jellyfin,
+    InternetArchive,
+}
+
+impl SourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceKind::Local => "local",
+            SourceKind::Audius => "audius",
+            SourceKind::OpenSubsonic => "opensubsonic",
+            SourceKind::Jellyfin => "jellyfin",
+            SourceKind::InternetArchive => "internet_archive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub id: i64,
+    pub source_kind: String,
+    pub external_id: Option<String>,
+    pub file_path: String,
+    pub file_hash: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<i32>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub duration_ms: u64,
+    pub sample_rate: Option<u32>,
+    pub bitrate: Option<u32>,
+    pub codec: Option<String>,
+    pub artwork_path: Option<String>,
+    pub liked: bool,
+    pub play_count: i64,
+    pub added_at: i64,
+    pub modified_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub album: String,
+    pub artist: String,
+    pub year: Option<i32>,
+    pub track_count: i64,
+    pub duration_ms: i64,
+    pub artwork_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub artist: String,
+    pub album_count: i64,
+    pub track_count: i64,
+    pub artwork_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub track_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackStatus {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackStateSnapshot {
+    pub status: PlaybackStatus,
+    pub current_track: Option<Track>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub volume: f32,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub queue: Vec<Track>,
+    pub queue_index: Option<usize>,
+    pub active_device: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSummary {
+    pub folder: String,
+    pub scanned_files: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub skipped_duplicates: usize,
+    pub errors: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTrackResult {
+    pub source_kind: SourceKind,
+    pub external_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: u64,
+    pub artwork_url: Option<String>,
+    pub stream_url: String,
+    pub genre: Option<String>,
+    pub is_streamable: bool,
+}

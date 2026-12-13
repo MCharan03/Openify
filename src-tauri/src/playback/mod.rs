@@ -1,0 +1,193 @@
+use crate::audio::{AudioCommand, AudioEngine};
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{PlaybackStateSnapshot, RepeatMode, Track};
+use crate::sources::AudioStreamInput;
+use rand::seq::SliceRandom;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub struct PlaybackController {
+    pub engine: AudioEngine,
+    queue: Mutex<Vec<Track>>,
+    queue_index: Mutex<Option<usize>>,
+    shuffle: Mutex<bool>,
+    repeat: Mutex<RepeatMode>,
+}
+
+impl PlaybackController {
+    pub fn new() -> Self {
+        Self {
+            engine: AudioEngine::new(),
+            queue: Mutex::new(Vec::new()),
+            queue_index: Mutex::new(None),
+            shuffle: Mutex::new(false),
+            repeat: Mutex::new(RepeatMode::Off),
+        }
+    }
+
+    pub fn play_queue(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        db: &Database,
+    ) -> AppResult<()> {
+        if tracks.is_empty() || start_index >= tracks.len() {
+            return Err(AppError::InvalidInput(
+                "Invalid queue or start index".into(),
+            ));
+        }
+        let target = tracks[start_index].clone();
+        *self.queue.lock().unwrap() = tracks;
+        *self.queue_index.lock().unwrap() = Some(start_index);
+
+        self.start_track(&target, db)
+    }
+
+    fn start_track(&self, track: &Track, db: &Database) -> AppResult<()> {
+        let input = if track.source_kind == "local" {
+            AudioStreamInput::LocalFile(PathBuf::from(&track.file_path))
+        } else {
+            AudioStreamInput::RemoteUrl(track.file_path.clone())
+        };
+        if track.id > 0 {
+            let _ = db.record_play(track.id);
+        }
+        self.engine.send(AudioCommand::LoadAndPlay {
+            input,
+            duration_hint_ms: track.duration_ms,
+        })
+    }
+
+    pub fn pause(&self) -> AppResult<()> {
+        self.engine.send(AudioCommand::Pause)
+    }
+
+    pub fn resume(&self) -> AppResult<()> {
+        self.engine.send(AudioCommand::Resume)
+    }
+
+    pub fn stop(&self) -> AppResult<()> {
+        self.engine.send(AudioCommand::Stop)
+    }
+
+    pub fn seek(&self, position_ms: u64) -> AppResult<()> {
+        self.engine.send(AudioCommand::Seek(position_ms))
+    }
+
+    pub fn next(&self, db: &Database) -> AppResult<Option<Track>> {
+        let queue = self.queue.lock().unwrap().clone();
+        if queue.is_empty() {
+            return Ok(None);
+        }
+        let repeat = *self.repeat.lock().unwrap();
+        let shuffle = *self.shuffle.lock().unwrap();
+        let current = *self.queue_index.lock().unwrap();
+
+        let next_idx = match repeat {
+            RepeatMode::One => current.unwrap_or(0),
+            RepeatMode::All => {
+                if shuffle && queue.len() > 1 {
+                    let mut rng = rand::thread_rng();
+                    let choices: Vec<usize> =
+                        (0..queue.len()).filter(|&i| Some(i) != current).collect();
+                    *choices.choose(&mut rng).unwrap_or(&0)
+                } else {
+                    current.map(|i| (i + 1) % queue.len()).unwrap_or(0)
+                }
+            }
+            RepeatMode::Off => {
+                if shuffle && queue.len() > 1 {
+                    let mut rng = rand::thread_rng();
+                    let choices: Vec<usize> =
+                        (0..queue.len()).filter(|&i| Some(i) != current).collect();
+                    *choices.choose(&mut rng).unwrap_or(&0)
+                } else {
+                    let next = current.map(|i| i + 1).unwrap_or(0);
+                    if next >= queue.len() {
+                        self.stop()?;
+                        return Ok(None);
+                    }
+                    next
+                }
+            }
+        };
+
+        *self.queue_index.lock().unwrap() = Some(next_idx);
+        let track = queue[next_idx].clone();
+        self.start_track(&track, db)?;
+        Ok(Some(track))
+    }
+
+    pub fn previous(&self, db: &Database) -> AppResult<Option<Track>> {
+        let queue = self.queue.lock().unwrap().clone();
+        if queue.is_empty() {
+            return Ok(None);
+        }
+        let current = self.queue_index.lock().unwrap().unwrap_or(0);
+        let prev_idx = if current == 0 {
+            queue.len() - 1
+        } else {
+            current - 1
+        };
+        *self.queue_index.lock().unwrap() = Some(prev_idx);
+        let track = queue[prev_idx].clone();
+        self.start_track(&track, db)?;
+        Ok(Some(track))
+    }
+
+    pub fn toggle_shuffle(&self) -> bool {
+        let mut s = self.shuffle.lock().unwrap();
+        *s = !*s;
+        *s
+    }
+
+    pub fn cycle_repeat(&self) -> RepeatMode {
+        let mut r = self.repeat.lock().unwrap();
+        *r = match *r {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        };
+        *r
+    }
+
+    pub fn snapshot(&self) -> PlaybackStateSnapshot {
+        let queue = self.queue.lock().unwrap().clone();
+        let queue_index = *self.queue_index.lock().unwrap();
+        let current_track = queue_index.and_then(|i| queue.get(i).cloned());
+        let status = *self.engine.metrics.status.lock().unwrap();
+
+        PlaybackStateSnapshot {
+            status,
+            current_track,
+            position_ms: self
+                .engine
+                .metrics
+                .position_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            duration_ms: self
+                .engine
+                .metrics
+                .duration_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            volume: self.engine.metrics.volume(),
+            muted: self
+                .engine
+                .metrics
+                .muted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            shuffle: *self.shuffle.lock().unwrap(),
+            repeat: *self.repeat.lock().unwrap(),
+            queue,
+            queue_index,
+            active_device: self.engine.metrics.active_device.lock().unwrap().clone(),
+        }
+    }
+}
+
+impl Default for PlaybackController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
