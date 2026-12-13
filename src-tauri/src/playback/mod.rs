@@ -84,6 +84,22 @@ impl PlaybackController {
         let shuffle = *self.shuffle.lock().unwrap();
         let current = *self.queue_index.lock().unwrap();
 
+        let next = current.map(|i| i + 1).unwrap_or(0);
+        if let Some(cur_idx) = current {
+            if let Some(cur_track) = queue.get(cur_idx) {
+                let pos = self
+                    .engine
+                    .metrics
+                    .position_ms
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let dur = cur_track.duration_ms.max(1);
+                if cur_track.id > 0 && pos < dur / 3 {
+                    let _ = db.record_skip(cur_track.id);
+                }
+            }
+        }
+        let _ = next;
+
         let next_idx = match repeat {
             RepeatMode::One => current.unwrap_or(0),
             RepeatMode::All => {
@@ -177,11 +193,24 @@ impl PlaybackController {
                 .metrics
                 .muted
                 .load(std::sync::atomic::Ordering::Relaxed),
+            buffering: self
+                .engine
+                .metrics
+                .buffering
+                .load(std::sync::atomic::Ordering::Relaxed),
+            buffered_bytes: self
+                .engine
+                .metrics
+                .buffered_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
             shuffle: *self.shuffle.lock().unwrap(),
             repeat: *self.repeat.lock().unwrap(),
             queue,
             queue_index,
             active_device: self.engine.metrics.active_device.lock().unwrap().clone(),
+            last_error: self.engine.metrics.last_error.lock().unwrap().clone(),
+            spectrum: *self.engine.metrics.spectrum.lock().unwrap(),
+            dsp: self.engine.metrics.dsp_config.lock().unwrap().clone(),
         }
     }
 }

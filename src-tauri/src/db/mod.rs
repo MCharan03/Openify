@@ -149,6 +149,39 @@ impl Database {
                 COMMIT;",
             )?;
         }
+
+        if current < 2 {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tracks ADD COLUMN skip_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE tracks ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0;
+
+                CREATE TABLE IF NOT EXISTS search_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query TEXT NOT NULL UNIQUE,
+                    searched_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS lyrics_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    synced_lrc TEXT,
+                    plain_text TEXT,
+                    provider TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS metadata_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    mbid TEXT,
+                    artwork_url TEXT,
+                    payload_json TEXT,
+                    fetched_at INTEGER NOT NULL
+                );
+
+                INSERT INTO schema_migrations(version, applied_at) VALUES (2, strftime('%s','now'));
+                COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -529,6 +562,108 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
         Ok(())
+    }
+
+    pub fn record_skip(&self, track_id: i64) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tracks SET skip_count = skip_count + 1 WHERE id = ?1",
+            params![track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_search_history(&self, query: &str) -> AppResult<()> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO search_history(query, searched_at) VALUES (?1, ?2)
+             ON CONFLICT(query) DO UPDATE SET searched_at = excluded.searched_at",
+            params![trimmed, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_search_history(&self, limit: usize) -> AppResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT query FROM search_history ORDER BY searched_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_cached_lyrics(
+        &self,
+        key: &str,
+    ) -> AppResult<Option<(Option<String>, Option<String>, String)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT synced_lrc, plain_text, provider FROM lyrics_cache WHERE cache_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn put_cached_lyrics(
+        &self,
+        key: &str,
+        synced_lrc: Option<&str>,
+        plain_text: Option<&str>,
+        provider: &str,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO lyrics_cache(cache_key, synced_lrc, plain_text, provider, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                synced_lrc = excluded.synced_lrc,
+                plain_text = excluded.plain_text,
+                provider = excluded.provider,
+                fetched_at = excluded.fetched_at",
+            params![key, synced_lrc, plain_text, provider, now_epoch()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tracks_with_affinity(&self, limit: usize) -> AppResult<Vec<(Track, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {}, skip_count FROM tracks ORDER BY play_count DESC, added_at DESC LIMIT ?1",
+            Self::TRACK_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let t = Self::map_track(r)?;
+            let skips: i64 = r.get(22)?;
+            Ok((t, skips))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 

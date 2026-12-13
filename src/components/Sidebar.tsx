@@ -1,6 +1,7 @@
 import {
   Clock,
   Compass,
+  Flame,
   Heart,
   Home,
   Library,
@@ -15,6 +16,7 @@ import type { Playlist } from '../types/music';
 
 export type NavSection =
   | { kind: 'home' }
+  | { kind: 'explore' }
   | { kind: 'search' }
   | { kind: 'library' }
   | { kind: 'recent' }
@@ -22,7 +24,8 @@ export type NavSection =
   | { kind: 'settings' }
   | { kind: 'playlist'; id: number; name: string }
   | { kind: 'album'; album: string; artist: string }
-  | { kind: 'artist'; artist: string };
+  | { kind: 'artist'; artist: string }
+  | { kind: 'remote_artist'; userId: string; name: string };
 
 interface SidebarProps {
   collapsed: boolean;
@@ -43,6 +46,7 @@ export function Sidebar({
 }: SidebarProps) {
   const navItems: { kind: NavSection['kind']; label: string; icon: typeof Home }[] = [
     { kind: 'home', label: 'Home', icon: Home },
+    { kind: 'explore', label: 'Explore', icon: Flame },
     { kind: 'search', label: 'Search', icon: Search },
     { kind: 'library', label: 'Your Library', icon: Library },
     { kind: 'recent', label: 'Recently Played', icon: Clock },
@@ -58,7 +62,7 @@ export function Sidebar({
       <div className="flex items-center justify-between px-4 h-14 border-b border-zinc-800/60">
         {!collapsed && (
           <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-400 to-cyan-500 flex items-center justify-center shadow-sm">
+            <div className="w-7 h-7 rounded-lg bg-emerald-500 flex items-center justify-center shadow-sm">
               <Compass className="w-4 h-4 text-zinc-950" />
             </div>
             <span className="font-semibold tracking-tight text-zinc-100">PulseWave</span>
@@ -126,9 +130,7 @@ export function Sidebar({
               title={pl.name}
             >
               <ListMusic className="w-4 h-4 shrink-0 text-zinc-500" />
-              {!collapsed && (
-                <span className="truncate flex-1 text-left">{pl.name}</span>
-              )}
+              {!collapsed && <span className="truncate flex-1 text-left">{pl.name}</span>}
             </button>
           );
         })}

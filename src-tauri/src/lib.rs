@@ -3,19 +3,26 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod indexer;
+pub mod lyrics_meta;
 pub mod metadata;
 pub mod models;
+pub mod os_integration;
 pub mod playback;
+pub mod recommendations;
 pub mod sources;
 
+use audio::dsp::EqConfig;
 use commands::AppState;
 use db::Database;
+use models::AppPreferences;
+use os_integration::SmtcBridge;
 use playback::PlaybackController;
-use sources::AudiusSource;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use sources::{AudiusSource, InternetArchiveSource};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -34,11 +41,40 @@ pub fn run() {
             let audius = Arc::new(
                 AudiusSource::new("PulseWavePlayer").expect("Failed to init AudiusSource"),
             );
+            let internet_archive = Arc::new(
+                InternetArchiveSource::new().expect("Failed to init InternetArchiveSource"),
+            );
 
-            // Background playback tick & auto-advance watcher
+            // Restore saved volume and DSP config
+            if let Ok(Some(vol_s)) = db.get_setting("volume") {
+                if let Ok(v) = vol_s.parse::<f32>() {
+                    playback.engine.set_volume(v);
+                }
+            }
+            if let Ok(Some(dsp_s)) = db.get_setting("dsp_config") {
+                if let Ok(cfg) = serde_json::from_str::<EqConfig>(&dsp_s) {
+                    let _ = playback.engine.update_dsp(cfg);
+                }
+            }
+
+            // Initialize Windows SMTC via main window HWND
+            let hwnd_ptr = app.get_webview_window("main").and_then(|win| {
+                win.window_handle().ok().and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get() as *mut std::ffi::c_void),
+                    _ => None,
+                })
+            });
+            let smtc = Arc::new(SmtcBridge::new(
+                hwnd_ptr,
+                Arc::clone(&playback),
+                Arc::clone(&db),
+            ));
+
+            // Background playback tick, auto-advance & SMTC sync
             let handle = app.handle().clone();
             let pb_clone = Arc::clone(&playback);
             let db_clone = Arc::clone(&db);
+            let smtc_clone = Arc::clone(&smtc);
             std::thread::Builder::new()
                 .name("pulsewave-tick".into())
                 .spawn(move || loop {
@@ -52,14 +88,20 @@ pub fn run() {
                         let _ = pb_clone.next(&db_clone);
                     }
                     let snap = pb_clone.snapshot();
+                    smtc_clone.update_now_playing(
+                        snap.current_track.as_ref(),
+                        snap.status,
+                        snap.position_ms,
+                    );
                     let _ = handle.emit("player://tick", snap);
                 })
                 .ok();
 
-            // Native system tray
+            // Native system tray with WebView destroy/recreate support
             let show_item = MenuItem::with_id(app, "show", "Show PulseWave", true, None::<&str>)?;
+            let next_item = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &next_item, &quit_item])?;
 
             let _tray = TrayIconBuilder::new()
                 .menu(&menu)
@@ -68,6 +110,21 @@ pub fn run() {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();
+                        } else {
+                            let _ = WebviewWindowBuilder::new(
+                                app,
+                                "main",
+                                WebviewUrl::App("index.html".into()),
+                            )
+                            .title("PulseWave")
+                            .inner_size(1280.0, 820.0)
+                            .min_inner_size(900.0, 600.0)
+                            .build();
+                        }
+                    }
+                    "next" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let _ = state.playback.next(&state.db);
                         }
                     }
                     "quit" => {
@@ -82,14 +139,29 @@ pub fn run() {
                 playback,
                 artwork_dir,
                 audius,
+                internet_archive,
             });
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+                let prefs = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|s| s.db.get_setting("preferences").ok().flatten())
+                    .and_then(|j| serde_json::from_str::<AppPreferences>(&j).ok())
+                    .unwrap_or_default();
+
+                if prefs.close_to_tray {
+                    if prefs.destroy_webview_on_tray {
+                        // Destroy WebView window to minimize background RAM; Rust audio core stays alive
+                        let _ = window.destroy();
+                    } else {
+                        let _ = window.hide();
+                        api.prevent_close();
+                    }
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -97,6 +169,8 @@ pub fn run() {
             commands::list_watched_folders,
             commands::list_tracks,
             commands::search_local_tracks,
+            commands::search_unified,
+            commands::list_search_history,
             commands::list_albums,
             commands::list_artists,
             commands::list_liked_tracks,
@@ -122,7 +196,19 @@ pub fn run() {
             commands::get_playback_state,
             commands::list_audio_devices,
             commands::set_audio_device,
+            commands::set_dsp_config,
+            commands::get_eq_preset_bands,
             commands::search_audius_tracks,
+            commands::get_audius_trending,
+            commands::get_audius_artist_tracks,
+            commands::search_audius_playlists,
+            commands::resolve_remote_stream_url,
+            commands::get_recommendations,
+            commands::get_lyrics,
+            commands::lookup_cover_art,
+            commands::get_preferences,
+            commands::set_preferences,
+            commands::get_artwork_data_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PulseWave");

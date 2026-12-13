@@ -1,9 +1,15 @@
+pub mod dsp;
+pub mod stream;
+
+use crate::audio::dsp::{compute_spectrum_bins, DspProcessor, EqConfig};
+use crate::audio::stream::ProgressiveHttpStream;
 use crate::error::{AppError, AppResult};
 use crate::models::{AudioDeviceInfo, PlaybackStatus};
 use crate::sources::AudioStreamInput;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
+use rubato::{FftFixedInOut, Resampler};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -27,6 +33,7 @@ pub enum AudioCommand {
     Stop,
     Seek(u64),
     SetDevice(Option<String>),
+    UpdateDsp(EqConfig),
     Shutdown,
 }
 
@@ -34,10 +41,15 @@ pub struct SharedAudioMetrics {
     pub status: Mutex<PlaybackStatus>,
     pub position_ms: AtomicU64,
     pub duration_ms: AtomicU64,
-    pub volume_bits: AtomicU32, // f32 bits
+    pub volume_bits: AtomicU32,
     pub muted: AtomicBool,
+    pub buffering: Arc<AtomicBool>,
+    pub buffered_bytes: Arc<AtomicU64>,
     pub track_finished: AtomicBool,
     pub active_device: Mutex<Option<String>>,
+    pub last_error: Mutex<Option<String>>,
+    pub spectrum: Mutex<[u8; 16]>,
+    pub dsp_config: Mutex<EqConfig>,
 }
 
 impl SharedAudioMetrics {
@@ -48,8 +60,13 @@ impl SharedAudioMetrics {
             duration_ms: AtomicU64::new(0),
             volume_bits: AtomicU32::new(0.8_f32.to_bits()),
             muted: AtomicBool::new(false),
+            buffering: Arc::new(AtomicBool::new(false)),
+            buffered_bytes: Arc::new(AtomicU64::new(0)),
             track_finished: AtomicBool::new(false),
             active_device: Mutex::new(None),
+            last_error: Mutex::new(None),
+            spectrum: Mutex::new([0u8; 16]),
+            dsp_config: Mutex::new(EqConfig::default()),
         }
     }
 
@@ -121,6 +138,11 @@ impl AudioEngine {
     pub fn set_muted(&self, muted: bool) {
         self.metrics.muted.store(muted, Ordering::Relaxed);
     }
+
+    pub fn update_dsp(&self, cfg: EqConfig) -> AppResult<()> {
+        *self.metrics.dsp_config.lock().unwrap() = cfg.clone();
+        self.send(AudioCommand::UpdateDsp(cfg))
+    }
 }
 
 impl Default for AudioEngine {
@@ -155,18 +177,51 @@ type OpenedDecoder = (
     u64,
 );
 
-/// Self-contained decoder + CPAL WASAPI loop running on the dedicated audio thread.
+struct RubatoState {
+    resampler: FftFixedInOut<f32>,
+    in_buf: Vec<Vec<f32>>,
+    src_sr: u32,
+    dst_sr: u32,
+    speed: f32,
+    channels: usize,
+}
+
+impl RubatoState {
+    fn new(src_sr: u32, dst_sr: u32, speed: f32, channels: usize) -> Option<Self> {
+        let effective_in = ((src_sr as f64) * (speed as f64)).round().max(8000.0) as usize;
+        let out_sr = dst_sr.max(8000) as usize;
+        if effective_in == out_sr {
+            return None;
+        }
+        let resampler =
+            FftFixedInOut::<f32>::new(effective_in, out_sr, 1024, channels.max(1)).ok()?;
+        let in_buf = vec![Vec::with_capacity(2048); channels.max(1)];
+        Some(Self {
+            resampler,
+            in_buf,
+            src_sr,
+            dst_sr,
+            speed,
+            channels: channels.max(1),
+        })
+    }
+}
+
 fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioMetrics>) {
     let mut selected_device: Option<String> = None;
     let mut stream_holder: Option<(cpal::Stream, ringbuf::HeapProd<f32>, u32, u16)> =
         build_cpal_pipeline(selected_device.as_deref(), Arc::clone(&metrics));
+
+    let dst_sr_init = stream_holder.as_ref().map(|x| x.2).unwrap_or(44_100);
+    let mut dsp = DspProcessor::new(dst_sr_init);
+    let mut eq_cfg = metrics.dsp_config.lock().unwrap().clone();
+    let mut rubato_state: Option<RubatoState> = None;
 
     let mut active_decoder: Option<ActiveDecoder> = None;
     let mut draining_eof = false;
     let mut samples_played: u64 = 0;
 
     loop {
-        // Drain pending commands non-blockingly when playing, or block when idle
         let cmd_opt = if *metrics.status.lock().unwrap() == PlaybackStatus::Playing {
             rx.try_recv().ok()
         } else {
@@ -183,8 +238,11 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                 AudioCommand::Stop => {
                     active_decoder = None;
                     draining_eof = false;
+                    rubato_state = None;
                     *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
+                    metrics.buffering.store(false, Ordering::Relaxed);
                     metrics.position_ms.store(0, Ordering::Relaxed);
+                    *metrics.spectrum.lock().unwrap() = [0u8; 16];
                     samples_played = 0;
                 }
                 AudioCommand::Pause => {
@@ -195,10 +253,35 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                         *metrics.status.lock().unwrap() = PlaybackStatus::Playing;
                     }
                 }
+                AudioCommand::UpdateDsp(new_cfg) => {
+                    eq_cfg = new_cfg;
+                    dsp.update_config(&eq_cfg);
+                    if let Some((_, _, _, src_sr, _)) = active_decoder {
+                        if let Some((_, _, dst_sr, dst_ch)) = stream_holder {
+                            rubato_state = RubatoState::new(
+                                src_sr,
+                                dst_sr,
+                                eq_cfg.playback_speed.clamp(0.5, 2.0),
+                                dst_ch as usize,
+                            );
+                        }
+                    }
+                }
                 AudioCommand::SetDevice(dev) => {
                     selected_device = dev;
                     stream_holder =
                         build_cpal_pipeline(selected_device.as_deref(), Arc::clone(&metrics));
+                    if let Some((_, _, dst_sr, dst_ch)) = stream_holder {
+                        dsp.set_sample_rate(dst_sr, &eq_cfg);
+                        if let Some((_, _, _, src_sr, _)) = active_decoder {
+                            rubato_state = RubatoState::new(
+                                src_sr,
+                                dst_sr,
+                                eq_cfg.playback_speed.clamp(0.5, 2.0),
+                                dst_ch as usize,
+                            );
+                        }
+                    }
                 }
                 AudioCommand::Seek(target_ms) => {
                     if let Some((ref mut format, ref mut decoder, track_id, sr, _)) = active_decoder
@@ -228,18 +311,28 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                     draining_eof = false;
                     metrics.track_finished.store(false, Ordering::Relaxed);
                     metrics.position_ms.store(0, Ordering::Relaxed);
+                    *metrics.last_error.lock().unwrap() = None;
                     samples_played = 0;
 
-                    match open_symphonia_decoder(&input) {
+                    match open_symphonia_decoder(&input, Arc::clone(&metrics)) {
                         Ok((format, decoder, track_id, sr, ch, dur_ms)) => {
                             let final_dur = if dur_ms > 0 { dur_ms } else { duration_hint_ms };
                             metrics.duration_ms.store(final_dur, Ordering::Relaxed);
+                            if let Some((_, _, dst_sr, dst_ch)) = stream_holder {
+                                rubato_state = RubatoState::new(
+                                    sr,
+                                    dst_sr,
+                                    eq_cfg.playback_speed.clamp(0.5, 2.0),
+                                    dst_ch as usize,
+                                );
+                            }
                             active_decoder = Some((format, decoder, track_id, sr, ch));
                             *metrics.status.lock().unwrap() = PlaybackStatus::Playing;
                         }
                         Err(e) => {
-                            eprintln!("Failed to open audio stream: {e}");
+                            *metrics.last_error.lock().unwrap() = Some(e.to_string());
                             active_decoder = None;
+                            metrics.buffering.store(false, Ordering::Relaxed);
                             *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
                         }
                     }
@@ -247,14 +340,13 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
             }
         }
 
-        // Decode next packet into ring buffer when playing
         if *metrics.status.lock().unwrap() == PlaybackStatus::Playing {
             if let (
                 Some((ref mut format, ref mut decoder, track_id, src_sr, src_ch)),
                 Some((_, ref mut prod, dst_sr, dst_ch)),
             ) = (&mut active_decoder, &mut stream_holder)
             {
-                if prod.vacant_len() < (*dst_sr as usize * *dst_ch as usize) / 10 {
+                if prod.vacant_len() < (*dst_sr as usize * *dst_ch as usize) / 8 {
                     thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 }
@@ -276,8 +368,19 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                                 let pos_ms = (samples_played * 1000) / (*src_sr as u64).max(1);
                                 metrics.position_ms.store(pos_ms, Ordering::Relaxed);
 
-                                // Simple linear channel/rate adaptation for Phase 1
-                                push_adapted_samples(raw, *src_ch, *src_sr, *dst_ch, *dst_sr, prod);
+                                // Update lightweight visualization bins on worker thread
+                                *metrics.spectrum.lock().unwrap() = compute_spectrum_bins(raw);
+
+                                push_processed_samples(
+                                    raw,
+                                    *src_ch,
+                                    *src_sr,
+                                    *dst_ch,
+                                    *dst_sr,
+                                    &mut rubato_state,
+                                    &mut dsp,
+                                    prod,
+                                );
                             }
                             Err(SymphoniaError::DecodeError(_)) => continue,
                             Err(_) => {
@@ -287,7 +390,6 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                         }
                     }
                     Err(_) => {
-                        // End of stream: drain remaining samples in ring buffer before stopping
                         active_decoder = None;
                         draining_eof = true;
                     }
@@ -301,6 +403,7 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                     draining_eof = false;
                     metrics.track_finished.store(true, Ordering::Relaxed);
                     *metrics.status.lock().unwrap() = PlaybackStatus::Stopped;
+                    *metrics.spectrum.lock().unwrap() = [0u8; 16];
                 } else {
                     thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -364,12 +467,15 @@ fn build_cpal_pipeline(
     Some((stream, prod, sample_rate, channels))
 }
 
-fn push_adapted_samples(
+#[allow(clippy::too_many_arguments)]
+fn push_processed_samples(
     raw: &[f32],
     src_ch: u16,
-    src_sr: u32,
+    _src_sr: u32,
     dst_ch: u16,
-    dst_sr: u32,
+    _dst_sr: u32,
+    rubato_state: &mut Option<RubatoState>,
+    dsp: &mut DspProcessor,
     prod: &mut ringbuf::HeapProd<f32>,
 ) {
     let sc = src_ch.max(1) as usize;
@@ -379,27 +485,46 @@ fn push_adapted_samples(
         return;
     }
 
-    if src_sr == dst_sr && sc == dc {
-        for &s in raw {
-            let _ = prod.try_push(s);
+    if let Some(rs) = rubato_state {
+        for f in 0..src_frames {
+            for c in 0..dc {
+                let src_c = c.min(sc - 1);
+                rs.in_buf[c].push(raw[f * sc + src_c]);
+            }
+        }
+        let needed = rs.resampler.input_frames_next();
+        while rs.in_buf[0].len() >= needed {
+            let chunk: Vec<Vec<f32>> = rs
+                .in_buf
+                .iter_mut()
+                .map(|ch| ch.drain(..needed).collect())
+                .collect();
+            if let Ok(out_ch) = rs.resampler.process(&chunk, None) {
+                let out_frames = out_ch[0].len();
+                for f in 0..out_frames {
+                    for (c, ch_vec) in out_ch.iter().enumerate() {
+                        let s = dsp.process_sample(c, ch_vec[f]);
+                        let _ = prod.try_push(s);
+                    }
+                }
+            }
         }
         return;
     }
 
-    let ratio = src_sr as f64 / dst_sr.max(1) as f64;
-    let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
-    for df in 0..dst_frames {
-        let sf = ((df as f64) * ratio) as usize;
-        let sf_clamped = sf.min(src_frames - 1);
+    for f in 0..src_frames {
         for c in 0..dc {
             let src_c = c.min(sc - 1);
-            let sample = raw[sf_clamped * sc + src_c];
-            let _ = prod.try_push(sample);
+            let s = dsp.process_sample(c, raw[f * sc + src_c]);
+            let _ = prod.try_push(s);
         }
     }
 }
 
-fn open_symphonia_decoder(input: &AudioStreamInput) -> AppResult<OpenedDecoder> {
+fn open_symphonia_decoder(
+    input: &AudioStreamInput,
+    metrics: Arc<SharedAudioMetrics>,
+) -> AppResult<OpenedDecoder> {
     let mut hint = Hint::new();
     let mss = match input {
         AudioStreamInput::LocalFile(path) => {
@@ -410,33 +535,14 @@ fn open_symphonia_decoder(input: &AudioStreamInput) -> AppResult<OpenedDecoder> 
             MediaSourceStream::new(Box::new(file), Default::default())
         }
         AudioStreamInput::RemoteUrl(url) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| AppError::Audio(format!("Failed to create HTTP runtime: {e}")))?;
-            let bytes = rt.block_on(async {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
-                    .user_agent("PulseWave/0.1.0 (https://example.com)")
-                    .build()
-                    .map_err(|e| AppError::Audio(format!("HTTP client init failed: {e}")))?;
-                let resp = client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| AppError::Audio(format!("Remote audio fetch failed: {e}")))?;
-                if !resp.status().is_success() {
-                    return Err(AppError::Audio(format!(
-                        "Remote audio server returned HTTP {}",
-                        resp.status()
-                    )));
-                }
-                resp.bytes()
-                    .await
-                    .map_err(|e| AppError::Audio(format!("Remote audio read failed: {e}")))
-            })?;
-            let cursor = std::io::Cursor::new(bytes.to_vec());
-            MediaSourceStream::new(Box::new(cursor), Default::default())
+            hint.with_extension("mp3");
+            let stream = ProgressiveHttpStream::open(
+                url.clone(),
+                Arc::clone(&metrics.buffering),
+                Arc::clone(&metrics.buffered_bytes),
+            )
+            .map_err(AppError::Audio)?;
+            MediaSourceStream::new(Box::new(stream), Default::default())
         }
     };
 
@@ -483,14 +589,14 @@ mod tests {
 
     fn write_test_wav(path: &std::path::Path, duration_ms: u32, sample_rate: u32) {
         let num_samples = (sample_rate * duration_ms) / 1000;
-        let data_bytes = num_samples * 2; // mono 16-bit PCM
+        let data_bytes = num_samples * 2;
         let mut f = File::create(path).unwrap();
         f.write_all(b"RIFF").unwrap();
         f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
         f.write_all(b"WAVEfmt ").unwrap();
         f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
         f.write_all(&sample_rate.to_le_bytes()).unwrap();
         f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
         f.write_all(&2u16.to_le_bytes()).unwrap();
@@ -519,8 +625,9 @@ mod tests {
         let wav = dir.path().join("tone.wav");
         write_test_wav(&wav, 200, 44_100);
 
+        let metrics = Arc::new(SharedAudioMetrics::new());
         let (mut format, mut decoder, track_id, sr, ch, dur_ms) =
-            open_symphonia_decoder(&AudioStreamInput::LocalFile(wav)).unwrap();
+            open_symphonia_decoder(&AudioStreamInput::LocalFile(wav), metrics).unwrap();
         assert_eq!(sr, 44_100);
         assert_eq!(ch, 1);
         assert!(dur_ms >= 190 && dur_ms <= 210);
@@ -532,13 +639,30 @@ mod tests {
     }
 
     #[test]
+    fn rubato_resampler_converts_44100_to_48000() {
+        let rs = RubatoState::new(44_100, 48_000, 1.0, 2).unwrap();
+        let mut dsp = DspProcessor::new(48_000);
+        let rb = HeapRb::<f32>::new(48_000 * 2);
+        let (mut prod, _cons) = rb.split();
+        let dummy = vec![0.1_f32; 4096 * 2];
+        let mut opt = Some(rs);
+        push_processed_samples(&dummy, 2, 44_100, 2, 48_000, &mut opt, &mut dsp, &mut prod);
+        assert!(prod.occupied_len() > 0);
+    }
+
+    #[test]
     fn symphonia_rejects_missing_or_corrupt_file() {
         let dir = tempdir().unwrap();
+        let metrics = Arc::new(SharedAudioMetrics::new());
         let missing = dir.path().join("missing.mp3");
-        assert!(open_symphonia_decoder(&AudioStreamInput::LocalFile(missing)).is_err());
+        assert!(open_symphonia_decoder(
+            &AudioStreamInput::LocalFile(missing),
+            Arc::clone(&metrics)
+        )
+        .is_err());
 
         let corrupt = dir.path().join("corrupt.flac");
         std::fs::write(&corrupt, b"not-a-valid-flac-stream").unwrap();
-        assert!(open_symphonia_decoder(&AudioStreamInput::LocalFile(corrupt)).is_err());
+        assert!(open_symphonia_decoder(&AudioStreamInput::LocalFile(corrupt), metrics).is_err());
     }
 }

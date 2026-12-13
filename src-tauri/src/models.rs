@@ -1,3 +1,4 @@
+use crate::audio::dsp::EqConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,11 +105,16 @@ pub struct PlaybackStateSnapshot {
     pub duration_ms: u64,
     pub volume: f32,
     pub muted: bool,
+    pub buffering: bool,
+    pub buffered_bytes: u64,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
     pub active_device: Option<String>,
+    pub last_error: Option<String>,
+    pub spectrum: [u8; 16],
+    pub dsp: EqConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,4 +148,96 @@ pub struct RemoteTrackResult {
     pub stream_url: String,
     pub genre: Option<String>,
     pub is_streamable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteArtistResult {
+    pub source_kind: SourceKind,
+    pub external_id: String,
+    pub name: String,
+    pub handle: Option<String>,
+    pub follower_count: u64,
+    pub track_count: u64,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePlaylistResult {
+    pub source_kind: SourceKind,
+    pub external_id: String,
+    pub name: String,
+    pub creator: String,
+    pub track_count: usize,
+    pub artwork_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatus {
+    pub provider: SourceKind,
+    pub available: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedSearchResults {
+    pub query: String,
+    pub local_tracks: Vec<Track>,
+    pub remote_tracks: Vec<RemoteTrackResult>,
+    pub remote_artists: Vec<RemoteArtistResult>,
+    pub remote_playlists: Vec<RemotePlaylistResult>,
+    pub provider_statuses: Vec<ProviderStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendationMix {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub reason: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsResult {
+    pub track_title: String,
+    pub artist_name: String,
+    pub synced_lines: Vec<LyricLine>,
+    pub plain_text: Option<String>,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferences {
+    pub theme: String,
+    pub close_to_tray: bool,
+    pub destroy_webview_on_tray: bool,
+    pub autostart_windows: bool,
+    pub lyric_offset_ms: i64,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            close_to_tray: true,
+            destroy_webview_on_tray: false,
+            autostart_windows: false,
+            lyric_offset_ms: 0,
+        }
+    }
 }

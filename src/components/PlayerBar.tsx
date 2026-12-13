@@ -1,22 +1,29 @@
 import {
-  Disc3,
   ListOrdered,
+  Loader2,
+  Maximize2,
+  Mic2,
   Pause,
+  PictureInPicture2,
   Play,
   Repeat,
   Repeat1,
   Shuffle,
   SkipBack,
   SkipForward,
+  Sliders,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { formatDuration, resolveArtworkSrc } from '../services/api';
+import { formatDuration } from '../services/api';
+import { ArtworkImg } from './ArtworkImg';
 import type { PlaybackStateSnapshot } from '../types/music';
 
 interface PlayerBarProps {
   state: PlaybackStateSnapshot;
   queueOpen: boolean;
+  eqOpen: boolean;
+  lyricsOpen: boolean;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrevious: () => void;
@@ -26,11 +33,17 @@ interface PlayerBarProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleQueue: () => void;
+  onToggleEq: () => void;
+  onToggleLyrics: () => void;
+  onOpenFull: () => void;
+  onToggleMini: () => void;
 }
 
 export function PlayerBar({
   state,
   queueOpen,
+  eqOpen,
+  lyricsOpen,
   onTogglePlay,
   onNext,
   onPrevious,
@@ -40,30 +53,37 @@ export function PlayerBar({
   onToggleShuffle,
   onCycleRepeat,
   onToggleQueue,
+  onToggleEq,
+  onToggleLyrics,
+  onOpenFull,
+  onToggleMini,
 }: PlayerBarProps) {
   const track = state.currentTrack;
-  const art = resolveArtworkSrc(track?.artworkPath ?? null);
   const isPlaying = state.status === 'playing';
   const duration = Math.max(state.durationMs, 1);
 
   return (
     <footer className="h-20 bg-zinc-950/95 border-t border-zinc-800/80 px-4 flex items-center justify-between gap-4 shrink-0">
-      {/* Now Playing Info */}
       <div className="flex items-center gap-3 w-1/4 min-w-[180px]">
-        {art ? (
-          <img
-            src={art}
+        <button
+          onClick={onOpenFull}
+          title="Open Full-Screen Now Playing"
+          className="relative group shrink-0"
+        >
+          <ArtworkImg
+            src={track?.artworkPath ?? null}
             alt={track?.album ?? 'Album art'}
-            className="w-12 h-12 rounded-md object-cover bg-zinc-800 shrink-0 shadow"
+            className="w-12 h-12 rounded-md object-cover shadow"
+            iconClassName="w-5 h-5 text-zinc-600"
           />
-        ) : (
-          <div className="w-12 h-12 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0">
-            <Disc3 className="w-5 h-5 text-zinc-600" />
+          <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 rounded-md flex items-center justify-center transition-opacity">
+            <Maximize2 className="w-4 h-4 text-white" />
           </div>
-        )}
+        </button>
         <div className="min-w-0">
-          <div className="text-sm font-medium text-zinc-100 truncate">
-            {track ? track.title : 'Nothing playing'}
+          <div className="text-sm font-medium text-zinc-100 truncate flex items-center gap-1.5">
+            <span>{track ? track.title : 'Nothing playing'}</span>
+            {state.buffering && <Loader2 className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />}
           </div>
           <div className="text-xs text-zinc-400 truncate">
             {track ? track.artist : 'Select a track to start'}
@@ -71,7 +91,6 @@ export function PlayerBar({
         </div>
       </div>
 
-      {/* Transport & Seek */}
       <div className="flex flex-col items-center gap-1.5 flex-1 max-w-xl">
         <div className="flex items-center gap-4">
           <button
@@ -138,16 +157,44 @@ export function PlayerBar({
         </div>
       </div>
 
-      {/* Volume & Queue */}
-      <div className="flex items-center justify-end gap-3 w-1/4 min-w-[160px]">
+      <div className="flex items-center justify-end gap-2 w-1/4 min-w-[220px]">
+        <button
+          onClick={onToggleLyrics}
+          aria-label="Toggle lyrics"
+          title="Lyrics (Ctrl+L)"
+          className={`p-1.5 rounded-md transition-colors ${
+            lyricsOpen ? 'text-emerald-400 bg-zinc-800' : 'text-zinc-400 hover:text-zinc-100'
+          }`}
+        >
+          <Mic2 className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleEq}
+          aria-label="Toggle equalizer"
+          title="Equalizer & DSP (Ctrl+E)"
+          className={`p-1.5 rounded-md transition-colors ${
+            eqOpen ? 'text-emerald-400 bg-zinc-800' : 'text-zinc-400 hover:text-zinc-100'
+          }`}
+        >
+          <Sliders className="w-4 h-4" />
+        </button>
         <button
           onClick={onToggleQueue}
           aria-label="Toggle queue"
+          title="Queue"
           className={`p-1.5 rounded-md transition-colors ${
             queueOpen ? 'text-emerald-400 bg-zinc-800' : 'text-zinc-400 hover:text-zinc-100'
           }`}
         >
           <ListOrdered className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onToggleMini}
+          aria-label="Toggle mini player"
+          title="Compact Mini-Player (Ctrl+M)"
+          className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 transition-colors"
+        >
+          <PictureInPicture2 className="w-4 h-4" />
         </button>
         <button
           onClick={onToggleMute}
@@ -168,7 +215,7 @@ export function PlayerBar({
           value={state.muted ? 0 : state.volume}
           onChange={(e) => onVolumeChange(Number(e.target.value))}
           aria-label="Volume"
-          className="w-24 h-1 accent-emerald-400 cursor-pointer bg-zinc-800 rounded-lg"
+          className="w-20 h-1 accent-emerald-400 cursor-pointer bg-zinc-800 rounded-lg"
         />
       </div>
     </footer>

@@ -4,6 +4,17 @@ export type RepeatMode = 'off' | 'all' | 'one';
 
 export type PlaybackStatus = 'stopped' | 'playing' | 'paused';
 
+export interface EqConfig {
+  enabled: boolean;
+  preset: string;
+  preampDb: number;
+  bassBoostDb: number;
+  bandsDb: number[];
+  normalizeVolume: boolean;
+  playbackSpeed: number;
+  crossfadeMs: number;
+}
+
 export interface Track {
   id: number;
   sourceKind: string;
@@ -60,11 +71,16 @@ export interface PlaybackStateSnapshot {
   durationMs: number;
   volume: number;
   muted: boolean;
+  buffering: boolean;
+  bufferedBytes: number;
   shuffle: boolean;
   repeat: RepeatMode;
   queue: Track[];
   queueIndex: number | null;
   activeDevice: string | null;
+  lastError: string | null;
+  spectrum: number[];
+  dsp: EqConfig;
 }
 
 export interface AudioDeviceInfo {
@@ -92,4 +108,68 @@ export interface RemoteTrackResult {
   streamUrl: string;
   genre: string | null;
   isStreamable: boolean;
+}
+
+export interface RemoteArtistResult {
+  sourceKind: SourceKind;
+  externalId: string;
+  name: string;
+  handle: string | null;
+  followerCount: number;
+  trackCount: number;
+  bio: string | null;
+  avatarUrl: string | null;
+}
+
+export interface RemotePlaylistResult {
+  sourceKind: SourceKind;
+  externalId: string;
+  name: string;
+  creator: string;
+  trackCount: number;
+  artworkUrl: string | null;
+}
+
+export interface ProviderStatus {
+  provider: SourceKind;
+  available: boolean;
+  message: string;
+}
+
+export interface UnifiedSearchResults {
+  query: string;
+  localTracks: Track[];
+  remoteTracks: RemoteTrackResult[];
+  remoteArtists: RemoteArtistResult[];
+  remotePlaylists: RemotePlaylistResult[];
+  providerStatuses: ProviderStatus[];
+}
+
+export interface RecommendationMix {
+  id: string;
+  title: string;
+  subtitle: string;
+  reason: string;
+  tracks: Track[];
+}
+
+export interface LyricLine {
+  timeMs: number;
+  text: string;
+}
+
+export interface LyricsResult {
+  trackTitle: string;
+  artistName: string;
+  syncedLines: LyricLine[];
+  plainText: string | null;
+  provider: string;
+}
+
+export interface AppPreferences {
+  theme: 'dark' | 'light';
+  closeToTray: boolean;
+  destroyWebviewOnTray: boolean;
+  autostartWindows: boolean;
+  lyricOffsetMs: number;
 }

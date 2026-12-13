@@ -1,14 +1,22 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import type {
   AlbumSummary,
+  AppPreferences,
   ArtistSummary,
   AudioDeviceInfo,
+  EqConfig,
+  LyricsResult,
   PlaybackStateSnapshot,
   Playlist,
+  RecommendationMix,
+  RemoteArtistResult,
+  RemotePlaylistResult,
   RemoteTrackResult,
   RepeatMode,
   ScanSummary,
+  SourceKind,
   Track,
+  UnifiedSearchResults,
 } from '../types/music';
 
 export function isTauriRuntime(): boolean {
@@ -37,6 +45,9 @@ export const musicApi = {
   listTracks: (limit = 500, offset = 0) => invoke<Track[]>('list_tracks', { limit, offset }),
   searchLocalTracks: (query: string, limit = 100) =>
     invoke<Track[]>('search_local_tracks', { query, limit }),
+  searchUnified: (query: string, includeAudius = true, includeIa = true) =>
+    invoke<UnifiedSearchResults>('search_unified', { query, includeAudius, includeIa }),
+  listSearchHistory: () => invoke<string[]>('list_search_history'),
   listAlbums: () => invoke<AlbumSummary[]>('list_albums'),
   listArtists: () => invoke<ArtistSummary[]>('list_artists'),
   listLikedTracks: () => invoke<Track[]>('list_liked_tracks'),
@@ -63,13 +74,46 @@ export const musicApi = {
   previous: () => invoke<Track | null>('previous_track'),
   setVolume: (volume: number) => invoke<void>('set_volume', { volume }),
   setMuted: (muted: boolean) => invoke<void>('set_muted', { muted }),
-  toggleShuffle: () => invoke<boolean>('toggle_shuffle'),
+  toggleShuffle: () => invoke<boolLike>('toggle_shuffle') as Promise<boolean>,
   cycleRepeat: () => invoke<RepeatMode>('cycle_repeat'),
   getPlaybackState: () => invoke<PlaybackStateSnapshot>('get_playback_state'),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>('list_audio_devices'),
   setAudioDevice: (deviceName: string | null) =>
     invoke<void>('set_audio_device', { deviceName }),
 
+  setDspConfig: (config: EqConfig) => invoke<void>('set_dsp_config', { config }),
+  getEqPresetBands: (preset: string) => invoke<number[]>('get_eq_preset_bands', { preset }),
+
   searchAudius: (query: string, limit = 20) =>
     invoke<RemoteTrackResult[]>('search_audius_tracks', { query, limit }),
+  getAudiusTrending: (genre?: string, limit = 24, offset = 0) =>
+    invoke<RemoteTrackResult[]>('get_audius_trending', {
+      genre: genre ?? null,
+      limit,
+      offset,
+    }),
+  getAudiusArtistTracks: (userId: string) =>
+    invoke<[RemoteArtistResult | null, RemoteTrackResult[]]>('get_audius_artist_tracks', {
+      userId,
+    }),
+  searchAudiusPlaylists: (query: string) =>
+    invoke<RemotePlaylistResult[]>('search_audius_playlists', { query }),
+  resolveRemoteStreamUrl: (sourceKind: SourceKind, externalId: string) =>
+    invoke<string>('resolve_remote_stream_url', { sourceKind, externalId }),
+
+  getRecommendations: () => invoke<RecommendationMix[]>('get_recommendations'),
+  getLyrics: (title: string, artist: string, album?: string, durationSecs?: number) =>
+    invoke<LyricsResult>('get_lyrics', {
+      title,
+      artist,
+      album: album ?? null,
+      durationSecs: durationSecs ?? null,
+    }),
+  lookupCoverArt: (title: string, artist: string) =>
+    invoke<string | null>('lookup_cover_art', { title, artist }),
+
+  getPreferences: () => invoke<AppPreferences>('get_preferences'),
+  setPreferences: (prefs: AppPreferences) => invoke<void>('set_preferences', { prefs }),
 };
+
+type boolLike = boolean;

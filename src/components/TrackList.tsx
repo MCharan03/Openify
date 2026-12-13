@@ -1,5 +1,6 @@
-import { Disc3, Heart, Play } from 'lucide-react';
-import { formatDuration, resolveArtworkSrc } from '../services/api';
+import { Heart, Play } from 'lucide-react';
+import { formatDuration } from '../services/api';
+import { ArtworkImg } from './ArtworkImg';
 import type { Track } from '../types/music';
 
 interface TrackListProps {
@@ -36,7 +37,6 @@ export function TrackList({
   if (tracks.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-16 text-center border border-dashed border-zinc-800 rounded-xl bg-zinc-900/30">
-        <Disc3 className="w-10 h-10 text-zinc-600 mb-3" />
         <p className="text-sm text-zinc-400">{emptyMessage}</p>
       </div>
     );
@@ -58,7 +58,6 @@ export function TrackList({
         <tbody className="divide-y divide-zinc-900/60">
           {tracks.map((track, index) => {
             const isCurrent = currentTrackId === track.id;
-            const art = resolveArtworkSrc(track.artworkPath);
             return (
               <tr
                 key={`${track.id}-${track.filePath}`}
@@ -79,17 +78,12 @@ export function TrackList({
                 </td>
                 <td className="py-2 px-3">
                   <div className="flex items-center gap-3 min-w-0">
-                    {art ? (
-                      <img
-                        src={art}
-                        alt={track.album}
-                        className="w-9 h-9 rounded object-cover shrink-0 bg-zinc-800"
-                      />
-                    ) : (
-                      <div className="w-9 h-9 rounded bg-zinc-800/80 flex items-center justify-center shrink-0">
-                        <Disc3 className="w-4 h-4 text-zinc-500" />
-                      </div>
-                    )}
+                    <ArtworkImg
+                      src={track.artworkPath}
+                      alt={track.album}
+                      className="w-9 h-9 rounded object-cover shrink-0"
+                      iconClassName="w-4 h-4 text-zinc-500"
+                    />
                     <div className="min-w-0">
                       <div
                         className={`text-sm font-medium truncate ${

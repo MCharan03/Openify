@@ -1,27 +1,33 @@
 use crate::error::{AppError, AppResult};
-use crate::models::{RemoteTrackResult, SourceKind};
+use crate::models::{
+    ProviderStatus, RemoteArtistResult, RemotePlaylistResult, RemoteTrackResult, SourceKind,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Resolved audio input passed to the playback engine.
 #[derive(Debug, Clone)]
 pub enum AudioStreamInput {
     LocalFile(PathBuf),
     RemoteUrl(String),
 }
 
-/// Unified abstraction for local and authorized streaming music sources.
 #[async_trait]
 pub trait MusicSource: Send + Sync {
     fn id(&self) -> &str;
     fn kind(&self) -> SourceKind;
     async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>>;
     async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput>;
+    async fn health_check(&self) -> ProviderStatus {
+        ProviderStatus {
+            provider: self.kind(),
+            available: true,
+            message: "Ready".into(),
+        }
+    }
 }
 
-/// Local filesystem source adapter.
 pub struct LocalSource;
 
 #[async_trait]
@@ -35,7 +41,6 @@ impl MusicSource for LocalSource {
     }
 
     async fn search(&self, _query: &str, _limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
-        // Local search is served directly by the SQLite FTS5 engine.
         Ok(Vec::new())
     }
 
@@ -51,7 +56,7 @@ impl MusicSource for LocalSource {
     }
 }
 
-/// Audius public REST API v1 adapter (unauthenticated public catalog & streaming).
+/// Production Audius REST v1 client (official public endpoints, no DRM/gated bypass).
 pub struct AudiusSource {
     client: reqwest::Client,
     base_url: String,
@@ -59,8 +64,13 @@ pub struct AudiusSource {
 }
 
 #[derive(Debug, Deserialize)]
-struct AudiusSearchResponse {
-    data: Vec<AudiusTrackDto>,
+struct AudiusListResponse<T> {
+    data: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AudiusSingleResponse<T> {
+    data: T,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,13 +80,34 @@ struct AudiusTrackDto {
     duration: Option<u64>,
     genre: Option<String>,
     is_streamable: Option<bool>,
+    access: Option<AudiusAccessDto>,
     user: Option<AudiusUserDto>,
     artwork: Option<AudiusArtworkDto>,
 }
 
 #[derive(Debug, Deserialize)]
+struct AudiusAccessDto {
+    stream: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AudiusUserDto {
+    id: Option<String>,
     name: String,
+    handle: Option<String>,
+    follower_count: Option<u64>,
+    track_count: Option<u64>,
+    bio: Option<String>,
+    profile_picture: Option<AudiusArtworkDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AudiusPlaylistDto {
+    id: String,
+    playlist_name: String,
+    track_count: Option<usize>,
+    user: Option<AudiusUserDto>,
+    artwork: Option<AudiusArtworkDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +122,7 @@ impl AudiusSource {
     pub fn new(app_name: impl Into<String>) -> AppResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("PulseWave/0.1.0 (https://example.com)")
+            .user_agent("PulseWave/0.2.0 (https://example.com)")
             .build()
             .map_err(|e| AppError::Source(format!("Failed to build HTTP client: {e}")))?;
         Ok(Self {
@@ -99,6 +130,236 @@ impl AudiusSource {
             base_url: "https://api.audius.co/v1".to_string(),
             app_name: app_name.into(),
         })
+    }
+
+    fn map_track(&self, t: AudiusTrackDto) -> Option<RemoteTrackResult> {
+        // Respect Audius access/streamability flags; never bypass gated/restricted tracks
+        let streamable = t.is_streamable.unwrap_or(true)
+            && t.access.as_ref().and_then(|a| a.stream).unwrap_or(true);
+        if !streamable {
+            return None;
+        }
+        let artwork_url = t.artwork.and_then(|a| a.medium.or(a.small));
+        let stream_url = format!(
+            "{}/tracks/{}/stream?app_name={}",
+            self.base_url, t.id, self.app_name
+        );
+        Some(RemoteTrackResult {
+            source_kind: SourceKind::Audius,
+            external_id: t.id,
+            title: t.title,
+            artist: t
+                .user
+                .map(|u| u.name)
+                .unwrap_or_else(|| "Unknown Artist".into()),
+            album: None,
+            duration_ms: t.duration.unwrap_or(0) * 1000,
+            artwork_url,
+            stream_url,
+            genre: t.genre,
+            is_streamable: true,
+        })
+    }
+
+    fn handle_status(resp: reqwest::Response) -> AppResult<reqwest::Response> {
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("60");
+            return Err(AppError::Source(format!(
+                "Audius rate limit reached (HTTP 429). Retry after {retry}s."
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "Audius API returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp)
+    }
+
+    pub async fn trending_tracks(
+        &self,
+        genre: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<Vec<RemoteTrackResult>> {
+        let mut req = self
+            .client
+            .get(format!("{}/tracks/trending", self.base_url))
+            .query(&[
+                ("app_name", self.app_name.as_str()),
+                ("limit", &limit.min(50).to_string()),
+                ("offset", &offset.to_string()),
+            ]);
+        if let Some(g) = genre.filter(|s| !s.trim().is_empty()) {
+            req = req.query(&[("genre", g)]);
+        }
+        let resp = Self::handle_status(
+            req.send()
+                .await
+                .map_err(|e| AppError::Source(format!("Audius trending failed: {e}")))?,
+        )?;
+        let payload: AudiusListResponse<AudiusTrackDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Audius trending JSON: {e}")))?;
+        Ok(payload
+            .data
+            .into_iter()
+            .filter_map(|t| self.map_track(t))
+            .collect())
+    }
+
+    pub async fn search_artists(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> AppResult<Vec<RemoteArtistResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp = Self::handle_status(
+            self.client
+                .get(format!("{}/users/search", self.base_url))
+                .query(&[
+                    ("query", trimmed),
+                    ("app_name", &self.app_name),
+                    ("limit", &limit.min(30).to_string()),
+                ])
+                .send()
+                .await
+                .map_err(|e| AppError::Source(format!("Audius artist search failed: {e}")))?,
+        )?;
+        let payload: AudiusListResponse<AudiusUserDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Audius artist JSON: {e}")))?;
+
+        Ok(payload
+            .data
+            .into_iter()
+            .filter_map(|u| {
+                let id = u.id?;
+                Some(RemoteArtistResult {
+                    source_kind: SourceKind::Audius,
+                    external_id: id,
+                    name: u.name,
+                    handle: u.handle,
+                    follower_count: u.follower_count.unwrap_or(0),
+                    track_count: u.track_count.unwrap_or(0),
+                    bio: u.bio,
+                    avatar_url: u.profile_picture.and_then(|p| p.medium.or(p.small)),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn get_artist_tracks(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> AppResult<(Option<RemoteArtistResult>, Vec<RemoteTrackResult>)> {
+        let user_fut = self
+            .client
+            .get(format!("{}/users/{}", self.base_url, user_id))
+            .query(&[("app_name", &self.app_name)])
+            .send();
+        let tracks_fut = self
+            .client
+            .get(format!("{}/users/{}/tracks", self.base_url, user_id))
+            .query(&[
+                ("app_name", &self.app_name),
+                ("limit", &limit.min(50).to_string()),
+            ])
+            .send();
+
+        let (user_res, tracks_res) = tokio::join!(user_fut, tracks_fut);
+
+        let artist = if let Ok(r) = user_res {
+            if r.status().is_success() {
+                r.json::<AudiusSingleResponse<AudiusUserDto>>()
+                    .await
+                    .ok()
+                    .and_then(|p| {
+                        let u = p.data;
+                        Some(RemoteArtistResult {
+                            source_kind: SourceKind::Audius,
+                            external_id: u.id.unwrap_or_else(|| user_id.to_string()),
+                            name: u.name,
+                            handle: u.handle,
+                            follower_count: u.follower_count.unwrap_or(0),
+                            track_count: u.track_count.unwrap_or(0),
+                            bio: u.bio,
+                            avatar_url: u.profile_picture.and_then(|a| a.medium.or(a.small)),
+                        })
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let resp = Self::handle_status(
+            tracks_res
+                .map_err(|e| AppError::Source(format!("Audius artist tracks failed: {e}")))?,
+        )?;
+        let payload: AudiusListResponse<AudiusTrackDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Audius artist tracks JSON: {e}")))?;
+
+        let tracks = payload
+            .data
+            .into_iter()
+            .filter_map(|t| self.map_track(t))
+            .collect();
+        Ok((artist, tracks))
+    }
+
+    pub async fn search_playlists(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> AppResult<Vec<RemotePlaylistResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp = Self::handle_status(
+            self.client
+                .get(format!("{}/playlists/search", self.base_url))
+                .query(&[
+                    ("query", trimmed),
+                    ("app_name", &self.app_name),
+                    ("limit", &limit.min(30).to_string()),
+                ])
+                .send()
+                .await
+                .map_err(|e| AppError::Source(format!("Audius playlist search failed: {e}")))?,
+        )?;
+        let payload: AudiusListResponse<AudiusPlaylistDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Audius playlist JSON: {e}")))?;
+
+        Ok(payload
+            .data
+            .into_iter()
+            .map(|p| RemotePlaylistResult {
+                source_kind: SourceKind::Audius,
+                external_id: p.id,
+                name: p.playlist_name,
+                creator: p.user.map(|u| u.name).unwrap_or_else(|| "Unknown".into()),
+                track_count: p.track_count.unwrap_or(0),
+                artwork_url: p.artwork.and_then(|a| a.medium.or(a.small)),
+            })
+            .collect())
     }
 }
 
@@ -117,33 +378,20 @@ impl MusicSource for AudiusSource {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let resp = Self::handle_status(
+            self.client
+                .get(format!("{}/tracks/search", self.base_url))
+                .query(&[
+                    ("query", trimmed),
+                    ("app_name", &self.app_name),
+                    ("limit", &limit.min(50).to_string()),
+                ])
+                .send()
+                .await
+                .map_err(|e| AppError::Source(format!("Audius search request failed: {e}")))?,
+        )?;
 
-        let resp = self
-            .client
-            .get(format!("{}/tracks/search", self.base_url))
-            .query(&[
-                ("query", trimmed),
-                ("app_name", &self.app_name),
-                ("limit", &limit.min(50).to_string()),
-            ])
-            .send()
-            .await
-            .map_err(|e| AppError::Source(format!("Audius search request failed: {e}")))?;
-
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(AppError::Source(
-                "Audius API rate limit reached (HTTP 429). Please retry shortly.".to_string(),
-            ));
-        }
-
-        if !resp.status().is_success() {
-            return Err(AppError::Source(format!(
-                "Audius API returned HTTP {}",
-                resp.status()
-            )));
-        }
-
-        let payload: AudiusSearchResponse = resp
+        let payload: AudiusListResponse<AudiusTrackDto> = resp
             .json()
             .await
             .map_err(|e| AppError::Source(format!("Invalid Audius JSON response: {e}")))?;
@@ -151,29 +399,7 @@ impl MusicSource for AudiusSource {
         Ok(payload
             .data
             .into_iter()
-            .filter(|t| t.is_streamable.unwrap_or(true))
-            .map(|t| {
-                let artwork_url = t.artwork.and_then(|a| a.medium.or(a.small));
-                let stream_url = format!(
-                    "{}/tracks/{}/stream?app_name={}",
-                    self.base_url, t.id, self.app_name
-                );
-                RemoteTrackResult {
-                    source_kind: SourceKind::Audius,
-                    external_id: t.id,
-                    title: t.title,
-                    artist: t
-                        .user
-                        .map(|u| u.name)
-                        .unwrap_or_else(|| "Unknown Artist".into()),
-                    album: None,
-                    duration_ms: t.duration.unwrap_or(0) * 1000,
-                    artwork_url,
-                    stream_url,
-                    genre: t.genre,
-                    is_streamable: t.is_streamable.unwrap_or(true),
-                }
-            })
+            .filter_map(|t| self.map_track(t))
             .collect())
     }
 
@@ -184,6 +410,255 @@ impl MusicSource for AudiusSource {
         Ok(AudioStreamInput::RemoteUrl(format!(
             "{}/tracks/{}/stream?app_name={}",
             self.base_url, external_id, self.app_name
+        )))
+    }
+
+    async fn health_check(&self) -> ProviderStatus {
+        match self.trending_tracks(None, 1, 0).await {
+            Ok(_) => ProviderStatus {
+                provider: SourceKind::Audius,
+                available: true,
+                message: "Connected".into(),
+            },
+            Err(e) => ProviderStatus {
+                provider: SourceKind::Audius,
+                available: false,
+                message: e.to_string(),
+            },
+        }
+    }
+}
+
+/// Rights-cleared Internet Archive audio adapter (archive.org/advancedsearch.php + /metadata/{id}).
+pub struct InternetArchiveSource {
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaSearchResponse {
+    response: IaSearchDocs,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaSearchDocs {
+    docs: Vec<IaDoc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaDoc {
+    identifier: String,
+    title: Option<String>,
+    creator: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaMetadataResponse {
+    files: Option<Vec<IaFile>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaFile {
+    name: String,
+    format: Option<String>,
+    length: Option<String>,
+}
+
+impl InternetArchiveSource {
+    pub fn new() -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("PulseWave/0.2.0 (https://example.com)")
+            .build()
+            .map_err(|e| AppError::Source(format!("Failed to build IA HTTP client: {e}")))?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait]
+impl MusicSource for InternetArchiveSource {
+    fn id(&self) -> &str {
+        "internet-archive"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::InternetArchive
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q = format!(
+            "({trimmed}) AND mediatype:audio AND (collection:etree OR collection:opensource_audio)"
+        );
+        let resp = self
+            .client
+            .get("https://archive.org/advancedsearch.php")
+            .query(&[
+                ("q", q.as_str()),
+                ("output", "json"),
+                ("rows", &limit.min(15).to_string()),
+                ("fl[]", "identifier"),
+                ("fl[]", "title"),
+                ("fl[]", "creator"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("Internet Archive search failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "Internet Archive HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let payload: IaSearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid IA JSON: {e}")))?;
+
+        Ok(payload
+            .response
+            .docs
+            .into_iter()
+            .map(|d| {
+                let artist = match d.creator {
+                    Some(serde_json::Value::String(s)) => s,
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .first()
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Internet Archive")
+                        .to_string(),
+                    _ => "Internet Archive".to_string(),
+                };
+                RemoteTrackResult {
+                    source_kind: SourceKind::InternetArchive,
+                    external_id: d.identifier.clone(),
+                    title: d.title.unwrap_or_else(|| d.identifier.clone()),
+                    artist,
+                    album: Some("Internet Archive Audio".into()),
+                    duration_ms: 0,
+                    artwork_url: Some(format!("https://archive.org/services/img/{}", d.identifier)),
+                    stream_url: format!("ia://{}", d.identifier),
+                    genre: None,
+                    is_streamable: true,
+                }
+            })
+            .collect())
+    }
+
+    async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
+        let resp = self
+            .client
+            .get(format!("https://archive.org/metadata/{external_id}"))
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("IA metadata fetch failed: {e}")))?;
+        let meta: IaMetadataResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid IA metadata JSON: {e}")))?;
+
+        let file = meta
+            .files
+            .unwrap_or_default()
+            .into_iter()
+            .find(|f| {
+                let n = f.name.to_ascii_lowercase();
+                n.ends_with(".mp3") || n.ends_with(".flac") || n.ends_with(".ogg")
+            })
+            .ok_or_else(|| AppError::NotFound("No playable audio file in IA item".into()))?;
+
+        let _ = file.length;
+        Ok(AudioStreamInput::RemoteUrl(format!(
+            "https://archive.org/download/{external_id}/{}",
+            file.name
+        )))
+    }
+}
+
+/// Modular OpenSubsonic / Navidrome adapter (ready for user-configured server URL & credentials).
+pub struct OpenSubsonicSource {
+    pub base_url: String,
+    pub username: String,
+    pub token: String,
+    pub salt: String,
+}
+
+#[async_trait]
+impl MusicSource for OpenSubsonicSource {
+    fn id(&self) -> &str {
+        "opensubsonic"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::OpenSubsonic
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        if self.base_url.trim().is_empty() {
+            return Err(AppError::Source(
+                "OpenSubsonic server URL not configured".into(),
+            ));
+        }
+        Ok(Vec::new())
+    }
+
+    async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
+        if self.base_url.trim().is_empty() {
+            return Err(AppError::Source(
+                "OpenSubsonic server URL not configured".into(),
+            ));
+        }
+        Ok(AudioStreamInput::RemoteUrl(format!(
+            "{}/rest/stream?id={}&u={}&t={}&s={}&v=1.16.1&c=PulseWave",
+            self.base_url.trim_end_matches('/'),
+            external_id,
+            self.username,
+            self.token,
+            self.salt
+        )))
+    }
+}
+
+/// Modular Jellyfin adapter (ready for user-configured server URL & API token).
+pub struct JellyfinSource {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[async_trait]
+impl MusicSource for JellyfinSource {
+    fn id(&self) -> &str {
+        "jellyfin"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::Jellyfin
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        if self.base_url.trim().is_empty() {
+            return Err(AppError::Source(
+                "Jellyfin server URL not configured".into(),
+            ));
+        }
+        Ok(Vec::new())
+    }
+
+    async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
+        if self.base_url.trim().is_empty() {
+            return Err(AppError::Source(
+                "Jellyfin server URL not configured".into(),
+            ));
+        }
+        Ok(AudioStreamInput::RemoteUrl(format!(
+            "{}/Audio/{}/stream?static=true&api_key={}",
+            self.base_url.trim_end_matches('/'),
+            external_id,
+            self.api_key
         )))
     }
 }
