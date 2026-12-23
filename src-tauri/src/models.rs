@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum SourceKind {
     Local,
     Audius,
+    Jamendo,
+    SoundCloud,
     OpenSubsonic,
     Jellyfin,
     InternetArchive,
@@ -17,6 +19,8 @@ impl SourceKind {
         match self {
             SourceKind::Local => "local",
             SourceKind::Audius => "audius",
+            SourceKind::Jamendo => "jamendo",
+            SourceKind::SoundCloud => "soundcloud",
             SourceKind::OpenSubsonic => "opensubsonic",
             SourceKind::Jellyfin => "jellyfin",
             SourceKind::InternetArchive => "internet_archive",
@@ -150,6 +154,26 @@ pub struct RemoteTrackResult {
     pub stream_url: String,
     pub genre: Option<String>,
     pub is_streamable: bool,
+    #[serde(default)]
+    pub availability: Option<String>,
+    #[serde(default)]
+    pub is_exact_recording: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapability {
+    pub provider: String,
+    pub display_name: String,
+    pub full_track_playback: bool,
+    pub preview_only: bool,
+    pub live_radio: bool,
+    pub auth_required: bool,
+    pub subscription_required: bool,
+    pub audio_quality: String,
+    pub native_dsp_compatible: bool,
+    pub restrictions: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,12 +248,105 @@ pub struct LyricsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HybridRecommendationItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub mbid: Option<String>,
+    pub availability: String,
+    pub source_label: String,
+    pub reason: String,
+    pub local_track: Option<Track>,
+    pub remote_track: Option<RemoteTrackResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridMix {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub reason: String,
+    pub source: String,
+    pub items: Vec<HybridRecommendationItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendedArtist {
+    pub name: String,
+    pub mbid: Option<String>,
+    pub reason: String,
+    pub local_track_count: usize,
+    pub artwork_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridRecommendationsResult {
+    pub mixes: Vec<HybridMix>,
+    pub recommended_artists: Vec<RecommendedArtist>,
+    pub cloud_enabled: bool,
+    pub cloud_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
+    #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    #[serde(default)]
     pub destroy_webview_on_tray: bool,
+    #[serde(default)]
     pub autostart_windows: bool,
+    #[serde(default)]
     pub lyric_offset_ms: i64,
+    #[serde(default = "default_glass_intensity")]
+    pub glass_intensity: f32,
+    #[serde(default = "default_glass_profile")]
+    pub glass_profile: String,
+    #[serde(default = "default_true")]
+    pub dynamic_colors: bool,
+    #[serde(default = "default_transparency")]
+    pub transparency: f32,
+    #[serde(default = "default_animation_intensity")]
+    pub animation_intensity: String,
+    #[serde(default)]
+    pub battery_saver: bool,
+    #[serde(default)]
+    pub low_performance_mode: bool,
+    #[serde(default)]
+    pub listenbrainz_enabled: bool,
+    #[serde(default)]
+    pub listenbrainz_token: Option<String>,
+    #[serde(default)]
+    pub listenbrainz_username: Option<String>,
+    #[serde(default)]
+    pub jamendo_client_id: Option<String>,
+    #[serde(default)]
+    pub soundcloud_client_id: Option<String>,
+}
+
+fn default_theme() -> String {
+    "soft-light-glass".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_glass_intensity() -> f32 {
+    0.75
+}
+fn default_glass_profile() -> String {
+    "balanced".to_string()
+}
+fn default_transparency() -> f32 {
+    0.82
+}
+fn default_animation_intensity() -> String {
+    "normal".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,11 +363,23 @@ pub struct ListeningStats {
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
-            theme: "dark".to_string(),
+            theme: default_theme(),
             close_to_tray: true,
             destroy_webview_on_tray: false,
             autostart_windows: false,
             lyric_offset_ms: 0,
+            glass_intensity: default_glass_intensity(),
+            glass_profile: default_glass_profile(),
+            dynamic_colors: true,
+            transparency: default_transparency(),
+            animation_intensity: default_animation_intensity(),
+            battery_saver: false,
+            low_performance_mode: false,
+            listenbrainz_enabled: false,
+            listenbrainz_token: None,
+            listenbrainz_username: None,
+            jamendo_client_id: None,
+            soundcloud_client_id: None,
         }
     }
 }

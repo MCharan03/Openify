@@ -18,11 +18,12 @@
         "minWidth": 900,
         "minHeight": 600,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "decorations": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost https://*.audius.co https://*.archive.org data: blob:; media-src 'self' asset: http://asset.localhost https://*.audius.co https://*.archive.org; connect-src 'self' https://api.audius.co https://*.audius.co https://lrclib.net https://musicbrainz.org"
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost https://*.audius.co https://*.audius.org https://*.archive.org https://*.jamendo.com https://*.sndcdn.com https://coverartarchive.org data: blob:; media-src 'self' asset: http://asset.localhost https://*.audius.co https://*.archive.org https://*.jamendo.com; connect-src 'self' https://api.audius.co https://*.audius.co https://lrclib.net https://musicbrainz.org https://api.listenbrainz.org https://labs.api.listenbrainz.org https://api.jamendo.com"
     }
   },
   "bundle": {

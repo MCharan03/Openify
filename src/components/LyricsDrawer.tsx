@@ -1,4 +1,5 @@
-import { Mic2, Minus, Plus, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Maximize2, Mic2, Minimize2, Minus, Plus, X } from 'lucide-react';
 import type { LyricsResult } from '../types/music';
 
 interface LyricsDrawerProps {
@@ -20,7 +21,8 @@ export function LyricsDrawer({
   onChangeOffset,
   onClose,
 }: LyricsDrawerProps) {
-  if (!open) return null;
+  const [focusMode, setFocusMode] = useState(false);
+  const activeLineRef = useRef<HTMLParagraphElement | null>(null);
 
   const effectivePos = Math.max(0, positionMs + offsetMs);
   let activeIdx = -1;
@@ -34,78 +36,127 @@ export function LyricsDrawer({
     }
   }
 
+  useEffect(() => {
+    if (open && activeIdx >= 0 && activeLineRef.current) {
+      activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeIdx, open]);
+
+  if (!open) return null;
+
   return (
-    <aside className="w-80 bg-zinc-950 border-l border-zinc-800/80 flex flex-col shrink-0">
-      <div className="h-14 px-4 flex items-center justify-between border-b border-zinc-800/60">
+    <aside
+      aria-label="Lyrics panel"
+      className={`pw-glass-panel flex flex-col shrink-0 overflow-hidden ${
+        focusMode ? 'fixed inset-6 z-40 rounded-3xl' : 'w-80 rounded-3xl'
+      }`}
+    >
+      <div
+        className="h-13 px-4 flex items-center justify-between border-b"
+        style={{ borderColor: 'var(--pw-border-subtle)' }}
+      >
         <div className="flex items-center gap-2">
-          <Mic2 className="w-4 h-4 text-emerald-400" />
+          <Mic2 className="w-4 h-4" style={{ color: 'var(--pw-accent)' }} />
           <span className="text-sm font-semibold">Lyrics</span>
         </div>
         <div className="flex items-center gap-1">
           <button
             onClick={() => onChangeOffset(-250)}
-            title="Sync -250ms"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+            title="Lyrics earlier (-250ms)"
+            aria-label="Lyrics earlier 250ms"
+            className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer"
+            style={{ color: 'var(--pw-text-secondary)' }}
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
-          <span className="text-[10px] text-zinc-400 tabular-nums w-12 text-center">
+          <span className="text-[11px] tabular-nums px-1" style={{ color: 'var(--pw-text-muted)' }}>
             {offsetMs >= 0 ? `+${offsetMs}ms` : `${offsetMs}ms`}
           </span>
           <button
             onClick={() => onChangeOffset(250)}
-            title="Sync +250ms"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+            title="Lyrics later (+250ms)"
+            aria-label="Lyrics later 250ms"
+            className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer"
+            style={{ color: 'var(--pw-text-secondary)' }}
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
           <button
+            onClick={() => setFocusMode((v) => !v)}
+            aria-label={focusMode ? 'Exit focus mode' : 'Focus mode'}
+            title={focusMode ? 'Exit focus mode' : 'Focus mode'}
+            className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer"
+            style={{ color: 'var(--pw-text-secondary)' }}
+          >
+            {focusMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
             onClick={onClose}
             aria-label="Close lyrics"
-            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 ml-1"
+            className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer"
+            style={{ color: 'var(--pw-text-secondary)' }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4">
-        {loading ? (
-          <div className="space-y-3 animate-pulse">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div key={i} className="h-4 bg-zinc-800/70 rounded w-3/4" />
-            ))}
+      <div className={`flex-1 overflow-y-auto p-5 space-y-3 ${focusMode ? 'max-w-2xl mx-auto w-full py-10' : ''}`}>
+        {loading && (
+          <div className="space-y-3 py-6">
+            <div className="h-4 rounded-full w-3/4 pw-glass-pill animate-pulse" />
+            <div className="h-4 rounded-full w-5/6 pw-glass-pill animate-pulse" />
+            <div className="h-4 rounded-full w-2/3 pw-glass-pill animate-pulse" />
           </div>
-        ) : !lyrics ? (
-          <p className="text-xs text-zinc-500 text-center py-8">
-            Play a track to load synced or plain lyrics from LRCLIB.
-          </p>
-        ) : lyrics.syncedLines.length > 0 ? (
+        )}
+
+        {!loading && !lyrics && (
+          <div className="text-center py-12 space-y-1.5">
+            <p className="text-sm font-medium" style={{ color: 'var(--pw-text-secondary)' }}>
+              Lyrics unavailable
+            </p>
+            <p className="text-xs" style={{ color: 'var(--pw-text-muted)' }}>
+              Play a track to fetch synchronized lyrics via LRCLIB.
+            </p>
+          </div>
+        )}
+
+        {!loading && lyrics && lyrics.syncedLines.length > 0 && (
           <div className="space-y-3">
-            {lyrics.syncedLines.map((line, i) => (
-              <p
-                key={`${line.timeMs}-${i}`}
-                className={`text-sm transition-colors leading-relaxed ${
-                  i === activeIdx
-                    ? 'text-emerald-400 font-semibold'
-                    : i < activeIdx
-                      ? 'text-zinc-500'
-                      : 'text-zinc-300'
-                }`}
-              >
-                {line.text}
-              </p>
-            ))}
-            <div className="pt-4 text-[10px] text-zinc-600">Source: {lyrics.provider}</div>
+            {lyrics.syncedLines.map((line, i) => {
+              const active = i === activeIdx;
+              return (
+                <p
+                  key={`${line.timeMs}-${i}`}
+                  ref={active ? activeLineRef : undefined}
+                  className={`transition-all leading-relaxed ${
+                    focusMode ? 'text-2xl' : 'text-[15px]'
+                  } ${active ? 'font-bold scale-[1.01]' : 'opacity-55 font-medium'}`}
+                  style={{
+                    color: active ? 'var(--pw-accent)' : 'var(--pw-text-primary)',
+                  }}
+                >
+                  {line.text}
+                </p>
+              );
+            })}
           </div>
-        ) : lyrics.plainText ? (
-          <div className="whitespace-pre-wrap text-sm text-zinc-300 leading-relaxed">
+        )}
+
+        {!loading && lyrics && lyrics.syncedLines.length === 0 && lyrics.plainText && (
+          <pre
+            className={`whitespace-pre-wrap font-sans leading-relaxed ${
+              focusMode ? 'text-lg' : 'text-sm'
+            }`}
+            style={{ color: 'var(--pw-text-primary)' }}
+          >
             {lyrics.plainText}
-            <div className="pt-4 text-[10px] text-zinc-600">Source: {lyrics.provider}</div>
-          </div>
-        ) : (
-          <p className="text-xs text-zinc-500 text-center py-8">
-            No lyrics available for "{lyrics.trackTitle}".
+          </pre>
+        )}
+
+        {!loading && lyrics && lyrics.syncedLines.length === 0 && !lyrics.plainText && (
+          <p className="text-xs text-center py-10" style={{ color: 'var(--pw-text-muted)' }}>
+            No synchronized or plain lyrics found for this recording.
           </p>
         )}
       </div>

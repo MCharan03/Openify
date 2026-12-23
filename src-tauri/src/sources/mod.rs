@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ProviderStatus, RemoteArtistResult, RemotePlaylistResult, RemoteTrackResult, SourceKind,
+    ProviderCapability, ProviderStatus, RemoteArtistResult, RemotePlaylistResult,
+    RemoteTrackResult, SourceKind,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -158,6 +159,8 @@ impl AudiusSource {
             stream_url,
             genre: t.genre,
             is_streamable: true,
+            availability: Some("full_track".into()),
+            is_exact_recording: false,
         })
     }
 
@@ -543,6 +546,8 @@ impl MusicSource for InternetArchiveSource {
                     stream_url: format!("ia://{}", d.identifier),
                     genre: None,
                     is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: true,
                 }
             })
             .collect())
@@ -747,6 +752,8 @@ impl RadioBrowserSource {
                         .tags
                         .map(|t| t.split(',').take(2).collect::<Vec<_>>().join(", ")),
                     is_streamable: true,
+                    availability: Some("live_radio".into()),
+                    is_exact_recording: false,
                 }
             })
             .collect())
@@ -818,6 +825,8 @@ impl MusicSource for RadioBrowserSource {
                         .tags
                         .map(|t| t.split(',').take(2).collect::<Vec<_>>().join(", ")),
                     is_streamable: true,
+                    availability: Some("live_radio".into()),
+                    is_exact_recording: false,
                 }
             })
             .collect())
@@ -828,5 +837,355 @@ impl MusicSource for RadioBrowserSource {
             return Err(AppError::InvalidInput("Invalid radio stream URL".into()));
         }
         Ok(AudioStreamInput::RemoteUrl(external_id.to_string()))
+    }
+}
+
+/// Jamendo official non-commercial Creative Commons API v3.0 client.
+/// Requires a registered `client_id` (from AppPreferences or PULSEWAVE_JAMENDO_CLIENT_ID).
+pub struct JamendoSource {
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct JamendoTracksResponse {
+    results: Vec<JamendoTrackDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JamendoTrackDto {
+    id: String,
+    name: String,
+    duration: Option<u64>,
+    artist_name: Option<String>,
+    album_name: Option<String>,
+    album_image: Option<String>,
+    audio: Option<String>,
+    audiodownload_allowed: Option<bool>,
+}
+
+impl JamendoSource {
+    pub fn new() -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("PulseWave/2.0.0-alpha.1")
+            .build()
+            .map_err(|e| AppError::Source(format!("Failed to build Jamendo HTTP client: {e}")))?;
+        Ok(Self { client })
+    }
+
+    pub async fn search_with_client_id(
+        &self,
+        query: &str,
+        client_id: &str,
+        limit: usize,
+    ) -> AppResult<Vec<RemoteTrackResult>> {
+        let trimmed_id = client_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Jamendo Client ID is not configured".into(),
+            ));
+        }
+        let resp = self
+            .client
+            .get("https://api.jamendo.com/v3.0/tracks/")
+            .query(&[
+                ("client_id", trimmed_id),
+                ("format", "json"),
+                ("limit", &limit.min(30).to_string()),
+                ("search", query.trim()),
+                ("audioformat", "mp32"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("Jamendo search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!("Jamendo HTTP {}", resp.status())));
+        }
+        let parsed: JamendoTracksResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Jamendo JSON: {e}")))?;
+        Ok(parsed
+            .results
+            .into_iter()
+            .filter_map(|t| {
+                let stream = t.audio?;
+                if stream.is_empty() {
+                    return None;
+                }
+                let _ = t.audiodownload_allowed;
+                Some(RemoteTrackResult {
+                    source_kind: SourceKind::Jamendo,
+                    external_id: t.id,
+                    title: t.name,
+                    artist: t.artist_name.unwrap_or_else(|| "Jamendo Artist".into()),
+                    album: t.album_name,
+                    duration_ms: t.duration.unwrap_or(0) * 1000,
+                    artwork_url: t.album_image.filter(|u| u.starts_with("http")),
+                    stream_url: stream,
+                    genre: Some("Creative Commons".into()),
+                    is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: true,
+                })
+            })
+            .collect())
+    }
+}
+
+/// Config-gated SoundCloud public search/stream adapter (requires user-supplied Artist Pro Client ID).
+pub struct SoundCloudSource {
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct SoundCloudTrackDto {
+    id: u64,
+    title: String,
+    duration: Option<u64>,
+    genre: Option<String>,
+    streamable: Option<bool>,
+    artwork_url: Option<String>,
+    stream_url: Option<String>,
+    user: Option<SoundCloudUserDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SoundCloudUserDto {
+    username: Option<String>,
+}
+
+impl SoundCloudSource {
+    pub fn new() -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("PulseWave/2.0.0-alpha.1")
+            .build()
+            .map_err(|e| AppError::Source(format!("Failed to build SoundCloud HTTP client: {e}")))?;
+        Ok(Self { client })
+    }
+
+    pub async fn search_with_client_id(
+        &self,
+        query: &str,
+        client_id: &str,
+        limit: usize,
+    ) -> AppResult<Vec<RemoteTrackResult>> {
+        let trimmed_id = client_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(AppError::InvalidInput(
+                "SoundCloud Artist Pro Client ID is not configured".into(),
+            ));
+        }
+        let resp = self
+            .client
+            .get("https://api.soundcloud.com/tracks")
+            .query(&[
+                ("q", query.trim()),
+                ("client_id", trimmed_id),
+                ("limit", &limit.min(20).to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("SoundCloud search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "SoundCloud HTTP {}",
+                resp.status()
+            )));
+        }
+        let tracks: Vec<SoundCloudTrackDto> = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid SoundCloud JSON: {e}")))?;
+        Ok(tracks
+            .into_iter()
+            .filter(|t| t.streamable.unwrap_or(false))
+            .filter_map(|t| {
+                let raw_stream = t.stream_url?;
+                let stream_url = if raw_stream.contains('?') {
+                    format!("{raw_stream}&client_id={trimmed_id}")
+                } else {
+                    format!("{raw_stream}?client_id={trimmed_id}")
+                };
+                Some(RemoteTrackResult {
+                    source_kind: SourceKind::SoundCloud,
+                    external_id: t.id.to_string(),
+                    title: t.title,
+                    artist: t
+                        .user
+                        .and_then(|u| u.username)
+                        .unwrap_or_else(|| "SoundCloud Artist".into()),
+                    album: None,
+                    duration_ms: t.duration.unwrap_or(0),
+                    artwork_url: t.artwork_url.filter(|u| u.starts_with("http")),
+                    stream_url,
+                    genre: t.genre,
+                    is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: false,
+                })
+            })
+            .collect())
+    }
+}
+
+pub fn list_provider_capabilities(
+    jamendo_configured: bool,
+    soundcloud_configured: bool,
+    listenbrainz_enabled: bool,
+) -> Vec<ProviderCapability> {
+    vec![
+        ProviderCapability {
+            provider: "local".into(),
+            display_name: "Local Music Library".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "Lossless / Native (FLAC, WAV, MP3, OGG, AAC)".into(),
+            native_dsp_compatible: true,
+            restrictions: "User-owned files only".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "audius".into(),
+            display_name: "Audius".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "MP3 320 kbps".into(),
+            native_dsp_compatible: true,
+            restrictions: "Indie & user-uploaded catalog; gated tracks excluded".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "radio_browser".into(),
+            display_name: "Radio Browser".into(),
+            full_track_playback: false,
+            preview_only: false,
+            live_radio: true,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "Live MP3/AAC streams".into(),
+            native_dsp_compatible: true,
+            restrictions: "Live broadcast only (not on-demand songs)".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "internet_archive".into(),
+            display_name: "Internet Archive".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "FLAC / OGG / MP3".into(),
+            native_dsp_compatible: true,
+            restrictions: "Public domain & etree live concerts".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "jamendo".into(),
+            display_name: "Jamendo".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: true,
+            subscription_required: false,
+            audio_quality: "MP3 (VBR/320)".into(),
+            native_dsp_compatible: true,
+            restrictions: "Non-commercial Creative Commons API (requires user Client ID)".into(),
+            enabled: jamendo_configured,
+        },
+        ProviderCapability {
+            provider: "soundcloud".into(),
+            display_name: "SoundCloud".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: true,
+            subscription_required: true,
+            audio_quality: "AAC / MP3 stream".into(),
+            native_dsp_compatible: true,
+            restrictions: "Requires Artist Pro developer Client ID; streamable tracks only".into(),
+            enabled: soundcloud_configured,
+        },
+        ProviderCapability {
+            provider: "opensubsonic".into(),
+            display_name: "Navidrome / OpenSubsonic".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: true,
+            subscription_required: false,
+            audio_quality: "Lossless / Original".into(),
+            native_dsp_compatible: true,
+            restrictions: "Self-hosted personal server".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "jellyfin".into(),
+            display_name: "Jellyfin".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: true,
+            subscription_required: false,
+            audio_quality: "Lossless / Original".into(),
+            native_dsp_compatible: true,
+            restrictions: "Self-hosted personal server".into(),
+            enabled: true,
+        },
+        ProviderCapability {
+            provider: "listenbrainz".into(),
+            display_name: "ListenBrainz + MusicBrainz".into(),
+            full_track_playback: false,
+            preview_only: false,
+            live_radio: false,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "Metadata & Collaborative Filtering".into(),
+            native_dsp_compatible: false,
+            restrictions: "Recommendations & optional opt-in scrobbling (no audio)".into(),
+            enabled: listenbrainz_enabled,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_capabilities_reflect_configuration_and_restrictions() {
+        let caps = list_provider_capabilities(false, false, true);
+        let rb = caps.iter().find(|c| c.provider == "radio_browser").unwrap();
+        assert!(rb.live_radio);
+        assert!(!rb.full_track_playback);
+
+        let jam = caps.iter().find(|c| c.provider == "jamendo").unwrap();
+        assert!(!jam.enabled);
+        assert!(jam.native_dsp_compatible);
+
+        let sc = caps.iter().find(|c| c.provider == "soundcloud").unwrap();
+        assert!(!sc.enabled);
+        assert!(sc.subscription_required);
+
+        let lb = caps.iter().find(|c| c.provider == "listenbrainz").unwrap();
+        assert!(lb.enabled);
+        assert!(!lb.native_dsp_compatible);
+    }
+
+    #[tokio::test]
+    async fn jamendo_and_soundcloud_require_non_empty_client_id() {
+        let jam = JamendoSource::new().unwrap();
+        assert!(jam.search_with_client_id("ambient", "   ", 5).await.is_err());
+
+        let sc = SoundCloudSource::new().unwrap();
+        assert!(sc.search_with_client_id("synthwave", "", 5).await.is_err());
     }
 }

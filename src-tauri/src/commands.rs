@@ -5,19 +5,24 @@ use crate::error::AppResult;
 use crate::indexer::scan_folder;
 use crate::lyrics_meta::{fetch_lyrics_cached, lookup_cover_art_url};
 use crate::models::{
-    AlbumSummary, AppPreferences, ArtistSummary, AudioDeviceInfo, ListeningStats, LyricsResult,
-    PlaybackStateSnapshot, Playlist, ProviderStatus, RecommendationMix, RemoteArtistResult,
-    RemotePlaylistResult, RemoteTrackResult, RepeatMode, ScanSummary, SourceKind, Track,
-    UnifiedSearchResults,
+    AlbumSummary, AppPreferences, ArtistSummary, AudioDeviceInfo, HybridRecommendationsResult,
+    ListeningStats, LyricsResult, PlaybackStateSnapshot, Playlist, ProviderCapability,
+    ProviderStatus, RecommendationMix, RemoteArtistResult, RemotePlaylistResult, RemoteTrackResult,
+    RepeatMode, ScanSummary, SourceKind, Track, UnifiedSearchResults,
 };
 use crate::os_integration::set_windows_autostart;
 use crate::playback::PlaybackController;
-use crate::recommendations::generate_local_mixes;
+use crate::recommendations::{
+    generate_hybrid_recommendations, generate_local_mixes, submit_listenbrainz_listen,
+};
 use crate::search::intelligent_local_search;
-use crate::sources::{AudiusSource, InternetArchiveSource, MusicSource, RadioBrowserSource};
+use crate::sources::{
+    list_provider_capabilities, AudiusSource, InternetArchiveSource, JamendoSource, MusicSource,
+    RadioBrowserSource, SoundCloudSource,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Manager, State};
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -26,6 +31,8 @@ pub struct AppState {
     pub audius: Arc<AudiusSource>,
     pub internet_archive: Arc<InternetArchiveSource>,
     pub radio_browser: Arc<RadioBrowserSource>,
+    pub jamendo: Arc<JamendoSource>,
+    pub soundcloud: Arc<SoundCloudSource>,
 }
 
 #[tauri::command]
@@ -188,6 +195,53 @@ pub async fn search_unified(
             }
             Err(e) => statuses.push(ProviderStatus {
                 provider: SourceKind::RadioBrowser,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    let prefs = load_preferences(&state.db);
+    let jamendo_id = prefs
+        .jamendo_client_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PULSEWAVE_JAMENDO_CLIENT_ID").ok());
+    if let Some(cid) = jamendo_id {
+        match state.jamendo.search_with_client_id(&trimmed, &cid, 12).await {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::Jamendo,
+                    available: true,
+                    message: format!("{} tracks", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::Jamendo,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    let sc_id = prefs
+        .soundcloud_client_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PULSEWAVE_SOUNDCLOUD_CLIENT_ID").ok());
+    if let Some(cid) = sc_id {
+        match state.soundcloud.search_with_client_id(&trimmed, &cid, 10).await {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::SoundCloud,
+                    available: true,
+                    message: format!("{} tracks", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::SoundCloud,
                 available: false,
                 message: e.to_string(),
             }),
@@ -557,4 +611,92 @@ pub fn prune_missing_files(state: State<'_, AppState>) -> AppResult<usize> {
 #[tauri::command]
 pub fn export_playlist_m3u8(state: State<'_, AppState>, playlist_id: i64) -> AppResult<String> {
     state.db.export_playlist_m3u8(playlist_id)
+}
+
+fn load_preferences(db: &Database) -> AppPreferences {
+    db.get_setting("app_preferences")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<AppPreferences>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn get_provider_capabilities(state: State<'_, AppState>) -> AppResult<Vec<ProviderCapability>> {
+    let prefs = load_preferences(&state.db);
+    let jamendo_ok = prefs
+        .jamendo_client_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("PULSEWAVE_JAMENDO_CLIENT_ID").is_ok();
+    let sc_ok = prefs
+        .soundcloud_client_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("PULSEWAVE_SOUNDCLOUD_CLIENT_ID").is_ok();
+    Ok(list_provider_capabilities(
+        jamendo_ok,
+        sc_ok,
+        prefs.listenbrainz_enabled,
+    ))
+}
+
+#[tauri::command]
+pub async fn get_hybrid_recommendations(
+    state: State<'_, AppState>,
+) -> AppResult<HybridRecommendationsResult> {
+    let prefs = load_preferences(&state.db);
+    generate_hybrid_recommendations(&state.db, &prefs, Some(state.audius.as_ref())).await
+}
+
+#[tauri::command]
+pub async fn submit_listenbrainz_scrobble(
+    state: State<'_, AppState>,
+    artist: String,
+    track: String,
+    album: Option<String>,
+) -> AppResult<bool> {
+    let prefs = load_preferences(&state.db);
+    submit_listenbrainz_listen(&prefs, &artist, &track, album.as_deref()).await
+}
+
+#[tauri::command]
+pub fn app_window_minimize(app: tauri::AppHandle) -> AppResult<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn app_window_toggle_maximize(app: tauri::AppHandle) -> AppResult<bool> {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        if is_max {
+            let _ = win.unmaximize();
+            return Ok(false);
+        } else {
+            let _ = win.maximize();
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub fn app_window_close(app: tauri::AppHandle) -> AppResult<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn app_window_set_always_on_top(app: tauri::AppHandle, always_on_top: bool) -> AppResult<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(always_on_top);
+    }
+    Ok(())
 }

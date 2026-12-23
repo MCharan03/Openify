@@ -44,8 +44,8 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
     let t1 = music_dir.join("Alpha_Track.wav");
     let t2 = music_dir.join("Beta_Track.wav");
     let t1_dup = music_dir.join("Alpha_Copy.wav");
-    write_wav_fixture(&t1, 600, 440.0);
-    write_wav_fixture(&t2, 600, 523.25);
+    write_wav_fixture(&t1, 1500, 440.0);
+    write_wav_fixture(&t2, 1500, 523.25);
     std::fs::copy(&t1, &t1_dup).unwrap();
 
     let db = Database::open(&db_path).unwrap();
@@ -77,9 +77,15 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
     let p0 = Instant::now();
     pb.play_queue(tracks.clone(), 0, &db_reopened).unwrap();
 
-    std::thread::sleep(Duration::from_millis(120));
-    let snap = pb.snapshot();
-    assert_eq!(snap.status, PlaybackStatus::Playing);
+    let mut snap = pb.snapshot();
+    for _ in 0..40 {
+        if snap.status == PlaybackStatus::Playing {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        snap = pb.snapshot();
+    }
+    assert_eq!(snap.status, PlaybackStatus::Playing, "last_error={:?}", snap.last_error);
     let playback_latency = p0.elapsed();
     println!("Local WAV playback startup latency: {:?}", playback_latency);
     assert!(playback_latency < Duration::from_secs(2));
@@ -167,10 +173,7 @@ async fn m1_5_audius_streaming_through_native_audio_engine() {
 
         engine.send(AudioCommand::Stop).unwrap();
         std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            engine.metrics.get_status(),
-            PlaybackStatus::Stopped
-        );
+        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
     }
 
     // Invalid remote track error handling

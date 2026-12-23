@@ -20,7 +20,9 @@ use models::AppPreferences;
 use os_integration::SmtcBridge;
 use playback::PlaybackController;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sources::{AudiusSource, InternetArchiveSource, RadioBrowserSource};
+use sources::{
+    AudiusSource, InternetArchiveSource, JamendoSource, RadioBrowserSource, SoundCloudSource,
+};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -48,6 +50,9 @@ pub fn run() {
             );
             let radio_browser =
                 Arc::new(RadioBrowserSource::new().expect("Failed to init RadioBrowserSource"));
+            let jamendo = Arc::new(JamendoSource::new().expect("Failed to init JamendoSource"));
+            let soundcloud =
+                Arc::new(SoundCloudSource::new().expect("Failed to init SoundCloudSource"));
 
             if let Ok(folders) = db.list_watched_folders() {
                 spawn_folder_watcher(Arc::clone(&db), artwork_dir.clone(), folders);
@@ -149,6 +154,8 @@ pub fn run() {
                 audius,
                 internet_archive,
                 radio_browser,
+                jamendo,
+                soundcloud,
             });
 
             Ok(())
@@ -223,6 +230,13 @@ pub fn run() {
             commands::list_recently_added,
             commands::prune_missing_files,
             commands::export_playlist_m3u8,
+            commands::get_provider_capabilities,
+            commands::get_hybrid_recommendations,
+            commands::submit_listenbrainz_scrobble,
+            commands::app_window_minimize,
+            commands::app_window_toggle_maximize,
+            commands::app_window_close,
+            commands::app_window_set_always_on_top,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PulseWave");

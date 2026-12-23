@@ -46,6 +46,11 @@ impl PlaybackController {
 
     fn start_track(&self, track: &Track, db: &Database) -> AppResult<()> {
         let input = if track.source_kind == "local" {
+            if !db.is_local_path_authorized(&track.file_path) {
+                return Err(AppError::InvalidInput(
+                    "Local file path is not in an indexed or watched library folder".into(),
+                ));
+            }
             AudioStreamInput::LocalFile(PathBuf::from(&track.file_path))
         } else {
             AudioStreamInput::RemoteUrl(track.file_path.clone())
@@ -218,5 +223,41 @@ impl PlaybackController {
 impl Default for PlaybackController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_queue_rejects_unindexed_local_path() {
+        let db = Database::open_in_memory().unwrap();
+        let pb = PlaybackController::new();
+        let bogus = Track {
+            id: 999,
+            source_kind: "local".into(),
+            external_id: None,
+            file_path: r"C:\Windows\System32\drivers\etc\hosts".into(),
+            file_hash: None,
+            title: "Hosts".into(),
+            artist: "System".into(),
+            album: "None".into(),
+            album_artist: None,
+            genre: None,
+            year: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms: 1000,
+            sample_rate: None,
+            bitrate: None,
+            codec: None,
+            artwork_path: None,
+            liked: false,
+            play_count: 0,
+            added_at: 0,
+            modified_at: 0,
+        };
+        assert!(pb.play_queue(vec![bogus], 0, &db).is_err());
     }
 }

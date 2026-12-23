@@ -2,7 +2,6 @@ import {
   BarChart3,
   Clock,
   Compass,
-  Flame,
   Heart,
   Home,
   Library,
@@ -48,7 +47,7 @@ export function Sidebar({
 }: SidebarProps) {
   const navItems: { kind: NavSection['kind']; label: string; icon: typeof Home }[] = [
     { kind: 'home', label: 'Home', icon: Home },
-    { kind: 'explore', label: 'Explore', icon: Flame },
+    { kind: 'explore', label: 'Explore', icon: Compass },
     { kind: 'search', label: 'Search', icon: Search },
     { kind: 'library', label: 'Your Library', icon: Library },
     { kind: 'recent', label: 'Recently Played', icon: Clock },
@@ -58,29 +57,32 @@ export function Sidebar({
 
   return (
     <aside
-      className={`flex flex-col bg-zinc-950 border-r border-zinc-800/80 transition-all duration-200 ${
-        collapsed ? 'w-16' : 'w-64'
-      } shrink-0`}
+      aria-label="Primary navigation"
+      className={`pw-glass-panel rounded-3xl flex flex-col shrink-0 transition-all duration-300 ${
+        collapsed ? 'w-[68px]' : 'w-60'
+      }`}
     >
-      <div className="flex items-center justify-between px-4 h-14 border-b border-zinc-800/60">
+      <div className="px-3 pt-3 pb-2 flex items-center justify-between">
         {!collapsed && (
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-emerald-500 flex items-center justify-center shadow-sm">
-              <Compass className="w-4 h-4 text-zinc-950" />
-            </div>
-            <span className="font-semibold tracking-tight text-zinc-100">PulseWave</span>
-          </div>
+          <span
+            className="text-[11px] font-semibold uppercase tracking-wider px-2"
+            style={{ color: 'var(--pw-text-muted)' }}
+          >
+            Discover
+          </span>
         )}
         <button
           onClick={onToggleCollapse}
           aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70 transition-colors"
+          title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer ml-auto"
+          style={{ color: 'var(--pw-text-secondary)' }}
         >
           {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
         </button>
       </div>
 
-      <nav className="p-2 space-y-1">
+      <nav className="px-2 space-y-1">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = active.kind === item.kind;
@@ -88,67 +90,92 @@ export function Sidebar({
             <button
               key={item.kind}
               onClick={() => onNavigate({ kind: item.kind } as NavSection)}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
-                isActive
-                  ? 'bg-zinc-800/90 text-emerald-400'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'
-              }`}
+              aria-current={isActive ? 'page' : undefined}
+              className="pw-focus-ring w-full flex items-center gap-3 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all cursor-pointer"
+              style={{
+                background: isActive ? 'var(--pw-nav-active)' : 'transparent',
+                color: isActive ? 'var(--pw-text-primary)' : 'var(--pw-text-secondary)',
+                fontWeight: isActive ? 600 : 500,
+              }}
               title={collapsed ? item.label : undefined}
             >
-              <Icon className="w-4 h-4 shrink-0" />
+              <Icon
+                className="w-4 h-4 shrink-0"
+                style={{ color: isActive ? 'var(--pw-accent)' : 'var(--pw-text-secondary)' }}
+              />
               {!collapsed && <span className="truncate">{item.label}</span>}
             </button>
           );
         })}
       </nav>
 
-      <div className="mt-2 px-3 flex items-center justify-between">
+      <div className="mt-4 pt-3 mx-3 border-t flex items-center justify-between" style={{ borderColor: 'var(--pw-border-subtle)' }}>
         {!collapsed && (
-          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+          <span
+            className="text-[11px] font-semibold uppercase tracking-wider"
+            style={{ color: 'var(--pw-text-muted)' }}
+          >
             Playlists
           </span>
         )}
         <button
           onClick={onCreatePlaylist}
           aria-label="Create playlist"
-          title="Create playlist"
-          className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70 transition-colors"
+          title="Create Playlist"
+          className="pw-focus-ring p-1.5 rounded-xl hover:bg-black/5 cursor-pointer"
+          style={{ color: 'var(--pw-text-secondary)' }}
         >
           <Plus className="w-4 h-4" />
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-0.5">
+      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1">
         {playlists.map((pl) => {
           const isActive = active.kind === 'playlist' && active.id === pl.id;
           return (
             <button
               key={pl.id}
               onClick={() => onNavigate({ kind: 'playlist', id: pl.id, name: pl.name })}
-              className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-md text-sm transition-colors ${
-                isActive
-                  ? 'bg-zinc-800 text-zinc-100'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900/70'
-              }`}
+              aria-current={isActive ? 'page' : undefined}
+              className="pw-focus-ring w-full flex items-center gap-2.5 px-3 py-2 rounded-2xl text-xs transition-all cursor-pointer"
+              style={{
+                background: isActive ? 'var(--pw-nav-active)' : 'transparent',
+                color: isActive ? 'var(--pw-text-primary)' : 'var(--pw-text-secondary)',
+                fontWeight: isActive ? 600 : 500,
+              }}
               title={pl.name}
             >
-              <ListMusic className="w-4 h-4 shrink-0 text-zinc-500" />
-              {!collapsed && <span className="truncate flex-1 text-left">{pl.name}</span>}
+              <ListMusic
+                className="w-4 h-4 shrink-0"
+                style={{ color: isActive ? 'var(--pw-accent)' : 'var(--pw-text-muted)' }}
+              />
+              {!collapsed && (
+                <>
+                  <span className="truncate flex-1 text-left">{pl.name}</span>
+                  <span className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                    {pl.trackCount}
+                  </span>
+                </>
+              )}
             </button>
           );
         })}
       </div>
 
-      <div className="p-2 border-t border-zinc-800/60">
+      <div className="p-2 border-t" style={{ borderColor: 'var(--pw-border-subtle)' }}>
         <button
           onClick={() => onNavigate({ kind: 'settings' })}
-          className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
-            active.kind === 'settings'
-              ? 'bg-zinc-800/90 text-emerald-400'
-              : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'
-          }`}
+          aria-current={active.kind === 'settings' ? 'page' : undefined}
+          className="pw-focus-ring w-full flex items-center gap-3 px-3 py-2 rounded-2xl text-[13px] font-medium transition-all cursor-pointer"
+          style={{
+            background: active.kind === 'settings' ? 'var(--pw-nav-active)' : 'transparent',
+            color: active.kind === 'settings' ? 'var(--pw-text-primary)' : 'var(--pw-text-secondary)',
+          }}
         >
-          <Settings className="w-4 h-4 shrink-0" />
+          <Settings
+            className="w-4 h-4 shrink-0"
+            style={{ color: active.kind === 'settings' ? 'var(--pw-accent)' : 'var(--pw-text-secondary)' }}
+          />
           {!collapsed && <span>Settings</span>}
         </button>
       </div>

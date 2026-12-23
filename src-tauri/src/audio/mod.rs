@@ -226,6 +226,8 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
     let mut active_decoder: Option<ActiveDecoder> = None;
     let mut draining_eof = false;
     let mut samples_played: u64 = 0;
+    let mut fade_in_remaining: u64 = 0;
+    let mut fade_in_total: u64 = 0;
 
     loop {
         let cmd_opt = if metrics.get_status() == PlaybackStatus::Playing {
@@ -332,6 +334,14 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                                     dst_ch as usize,
                                 );
                             }
+                            if eq_cfg.crossfade_ms > 0 {
+                                fade_in_total =
+                                    ((sr as u64) * (eq_cfg.crossfade_ms.min(12_000) as u64)) / 1000;
+                                fade_in_remaining = fade_in_total;
+                            } else {
+                                fade_in_total = 0;
+                                fade_in_remaining = 0;
+                            }
                             active_decoder = Some((format, decoder, track_id, sr, ch));
                             metrics.set_status(PlaybackStatus::Playing);
                         }
@@ -383,6 +393,9 @@ fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>, metrics: Arc<SharedAudioM
                                     *src_sr,
                                     *dst_ch,
                                     *dst_sr,
+                                    eq_cfg.mono,
+                                    &mut fade_in_remaining,
+                                    fade_in_total,
                                     &mut rubato_state,
                                     &mut dsp,
                                     prod,
@@ -480,6 +493,9 @@ fn push_processed_samples(
     _src_sr: u32,
     dst_ch: u16,
     _dst_sr: u32,
+    mono: bool,
+    fade_in_remaining: &mut u64,
+    fade_in_total: u64,
     rubato_state: &mut Option<RubatoState>,
     dsp: &mut DspProcessor,
     prod: &mut ringbuf::HeapProd<f32>,
@@ -491,11 +507,29 @@ fn push_processed_samples(
         return;
     }
 
+    let get_sample = |f: usize, c: usize, fade_rem: u64| -> f32 {
+        let base = if mono && sc >= 2 {
+            (raw[f * sc] + raw[f * sc + 1]) * 0.5
+        } else {
+            raw[f * sc + c.min(sc - 1)]
+        };
+        if fade_rem > 0 && fade_in_total > 0 {
+            let done = fade_in_total.saturating_sub(fade_rem);
+            let gain = (done as f32 / fade_in_total as f32).clamp(0.0, 1.0);
+            base * gain
+        } else {
+            base
+        }
+    };
+
     if let Some(rs) = rubato_state {
         for f in 0..src_frames {
+            let rem = *fade_in_remaining;
             for c in 0..dc {
-                let src_c = c.min(sc - 1);
-                rs.in_buf[c].push(raw[f * sc + src_c]);
+                rs.in_buf[c].push(get_sample(f, c, rem));
+            }
+            if *fade_in_remaining > 0 {
+                *fade_in_remaining -= 1;
             }
         }
         let needed = rs.resampler.input_frames_next();
@@ -519,10 +553,13 @@ fn push_processed_samples(
     }
 
     for f in 0..src_frames {
+        let rem = *fade_in_remaining;
         for c in 0..dc {
-            let src_c = c.min(sc - 1);
-            let s = dsp.process_sample(c, raw[f * sc + src_c]);
+            let s = dsp.process_sample(c, get_sample(f, c, rem));
             let _ = prod.try_push(s);
+        }
+        if *fade_in_remaining > 0 {
+            *fade_in_remaining -= 1;
         }
     }
 }
@@ -652,7 +689,20 @@ mod tests {
         let (mut prod, _cons) = rb.split();
         let dummy = vec![0.1_f32; 4096 * 2];
         let mut opt = Some(rs);
-        push_processed_samples(&dummy, 2, 44_100, 2, 48_000, &mut opt, &mut dsp, &mut prod);
+        let mut fade_rem = 0u64;
+        push_processed_samples(
+            &dummy,
+            2,
+            44_100,
+            2,
+            48_000,
+            false,
+            &mut fade_rem,
+            0,
+            &mut opt,
+            &mut dsp,
+            &mut prod,
+        );
         assert!(prod.occupied_len() > 0);
     }
 

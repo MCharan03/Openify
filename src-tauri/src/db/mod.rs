@@ -764,6 +764,43 @@ impl Database {
             top_tracks,
         })
     }
+
+    /// Verifies that a local file path is either indexed in `tracks` or resides inside a `watched_folders` root.
+    pub fn is_local_path_authorized(&self, file_path: &str) -> bool {
+        let p = Path::new(file_path);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let Ok(canon_p) = std::fs::canonicalize(p) else {
+            return false;
+        };
+        let conn = self.conn.lock().unwrap();
+        let indexed: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM tracks WHERE file_path = ?1 AND source_kind = 'local' LIMIT 1",
+                params![file_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if indexed.is_some() {
+            return true;
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT path FROM watched_folders") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for folder in rows.flatten() {
+                    if let Ok(canon_dir) = std::fs::canonicalize(&folder) {
+                        if canon_p.starts_with(&canon_dir) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

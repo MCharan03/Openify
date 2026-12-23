@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Disc3 } from 'lucide-react';
 import { isTauriRuntime } from '../services/api';
 
+const MAX_ARTWORK_CACHE = 60;
 const artworkCache = new Map<string, string>();
 
 interface ArtworkImgProps {
@@ -12,7 +13,13 @@ interface ArtworkImgProps {
   iconClassName?: string;
 }
 
-export function ArtworkImg({ src, alt, className = 'w-10 h-10 rounded object-cover', iconClassName = 'w-5 h-5 text-zinc-600' }: ArtworkImgProps) {
+export function ArtworkImg({
+  src,
+  alt,
+  className = 'w-10 h-10 rounded object-cover',
+  iconClassName = 'w-5 h-5 opacity-55',
+}: ArtworkImgProps) {
+  const [failed, setFailed] = useState(false);
   const [resolved, setResolved] = useState<string | null>(() => {
     if (!src) return null;
     if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('data:')) return src;
@@ -20,6 +27,7 @@ export function ArtworkImg({ src, alt, className = 'w-10 h-10 rounded object-cov
   });
 
   useEffect(() => {
+    setFailed(false);
     if (!src) {
       setResolved(null);
       return;
@@ -37,6 +45,10 @@ export function ArtworkImg({ src, alt, className = 'w-10 h-10 rounded object-cov
     let active = true;
     invoke<string>('get_artwork_data_url', { path: src })
       .then((dataUrl) => {
+        if (artworkCache.size >= MAX_ARTWORK_CACHE) {
+          const oldest = artworkCache.keys().next().value;
+          if (oldest !== undefined) artworkCache.delete(oldest);
+        }
         artworkCache.set(src, dataUrl);
         if (active) setResolved(dataUrl);
       })
@@ -48,13 +60,25 @@ export function ArtworkImg({ src, alt, className = 'w-10 h-10 rounded object-cov
     };
   }, [src]);
 
-  if (!resolved) {
+  if (!resolved || failed) {
     return (
-      <div className={`${className} bg-zinc-800/80 flex items-center justify-center shrink-0`}>
+      <div
+        className={`${className} flex items-center justify-center`}
+        style={{ background: 'var(--pw-surface-pill)', color: 'var(--pw-text-muted)' }}
+      >
         <Disc3 className={iconClassName} />
       </div>
     );
   }
 
-  return <img src={resolved} alt={alt} className={className} />;
+  return (
+    <img
+      src={resolved}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+      className={`${className} object-cover`}
+    />
+  );
 }

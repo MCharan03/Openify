@@ -1,0 +1,247 @@
+/* ==========================================================================
+   PulseWave — Soft Light Dynamic Glass Design System (M5.1.4)
+   Pearl #F7F7FB | Lavender #DCD2F3 | Ice Blue #DCEAF7 | Peach #F5D5CB | Graphite #302B40
+   ========================================================================== */
+
+:root,
+[data-theme="soft-light-glass"] {
+  --pw-bg-pearl: #F7F7FB;
+  --pw-ambient-1: #DCD2F3;
+  --pw-ambient-2: #DCEAF7;
+  --pw-ambient-3: #F5D5CB;
+  --pw-accent: #6B5CE7;
+  --pw-accent-secondary: #4C8CE6;
+  --pw-progress-fill: #6B5CE7;
+  --pw-nav-active: rgba(220, 210, 243, 0.58);
+  --pw-button-highlight: rgba(107, 92, 231, 0.14);
+
+  --pw-text-primary: #302B40;
+  --pw-text-secondary: #544E68;
+  --pw-text-muted: #76708A;
+
+  --pw-glass-alpha: 0.78;
+  --pw-glass-blur: 14px;
+  --pw-surface-panel: rgba(255, 255, 255, var(--pw-glass-alpha));
+  --pw-surface-card: rgba(255, 255, 255, 0.72);
+  --pw-surface-card-hover: rgba(255, 255, 255, 0.90);
+  --pw-surface-pill: rgba(48, 43, 64, 0.055);
+  --pw-border-glass: rgba(255, 255, 255, 0.88);
+  --pw-border-subtle: rgba(48, 43, 64, 0.08);
+  --pw-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  --pw-shadow-glass: 0 14px 36px -14px rgba(48, 43, 64, 0.11), 0 2px 8px rgba(48, 43, 64, 0.04);
+  --pw-shadow-dock: 0 20px 44px -16px rgba(48, 43, 64, 0.16), 0 4px 12px rgba(48, 43, 64, 0.05);
+
+  --pw-motion-duration: 240ms;
+  --pw-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  color-scheme: light;
+}
+
+[data-theme="light"] {
+  --pw-bg-pearl: #FAFAFD;
+  --pw-ambient-1: #E9E4F7;
+  --pw-ambient-2: #E6EFF8;
+  --pw-ambient-3: #F8E5DF;
+  --pw-text-primary: #262234;
+  --pw-text-secondary: #4D4860;
+  --pw-text-muted: #706A84;
+  --pw-surface-panel: rgba(255, 255, 255, 0.88);
+  --pw-surface-card: rgba(255, 255, 255, 0.78);
+  --pw-surface-card-hover: rgba(255, 255, 255, 0.96);
+  --pw-surface-pill: rgba(38, 34, 52, 0.06);
+  --pw-border-glass: rgba(255, 255, 255, 0.95);
+  --pw-border-subtle: rgba(38, 34, 52, 0.09);
+  --pw-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 1);
+  --pw-shadow-glass: 0 10px 28px -12px rgba(38, 34, 52, 0.09);
+  --pw-shadow-dock: 0 16px 36px -14px rgba(38, 34, 52, 0.14);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --pw-bg-pearl: #111119;
+  --pw-ambient-1: #231E3A;
+  --pw-ambient-2: #162336;
+  --pw-ambient-3: #2B1D24;
+  --pw-accent: #9A8CFF;
+  --pw-accent-secondary: #6FB3FF;
+  --pw-progress-fill: #9A8CFF;
+  --pw-nav-active: rgba(154, 140, 255, 0.18);
+  --pw-button-highlight: rgba(154, 140, 255, 0.18);
+  --pw-text-primary: #F3F2F8;
+  --pw-text-secondary: #B9B5C9;
+  --pw-text-muted: #848099;
+  --pw-surface-panel: rgba(26, 26, 38, 0.78);
+  --pw-surface-card: rgba(34, 34, 48, 0.64);
+  --pw-surface-card-hover: rgba(44, 44, 62, 0.84);
+  --pw-surface-pill: rgba(255, 255, 255, 0.07);
+  --pw-border-glass: rgba(255, 255, 255, 0.11);
+  --pw-border-subtle: rgba(255, 255, 255, 0.08);
+  --pw-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --pw-shadow-glass: 0 14px 36px -14px rgba(0, 0, 0, 0.48);
+  --pw-shadow-dock: 0 20px 44px -16px rgba(0, 0, 0, 0.62);
+  color-scheme: dark;
+}
+
+[data-theme="amoled"] {
+  --pw-bg-pearl: #000000;
+  --pw-ambient-1: #120F22;
+  --pw-ambient-2: #0A1320;
+  --pw-ambient-3: #180E14;
+  --pw-accent: #A79BFF;
+  --pw-accent-secondary: #74B9FF;
+  --pw-progress-fill: #A79BFF;
+  --pw-nav-active: rgba(167, 155, 255, 0.18);
+  --pw-button-highlight: rgba(167, 155, 255, 0.18);
+  --pw-text-primary: #FFFFFF;
+  --pw-text-secondary: #B7B4C7;
+  --pw-text-muted: #7C7890;
+  --pw-surface-panel: rgba(14, 14, 20, 0.86);
+  --pw-surface-card: rgba(20, 20, 28, 0.72);
+  --pw-surface-card-hover: rgba(30, 30, 42, 0.9);
+  --pw-surface-pill: rgba(255, 255, 255, 0.08);
+  --pw-border-glass: rgba(255, 255, 255, 0.10);
+  --pw-border-subtle: rgba(255, 255, 255, 0.08);
+  --pw-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --pw-shadow-glass: 0 14px 36px -14px rgba(0, 0, 0, 0.72);
+  --pw-shadow-dock: 0 20px 44px -16px rgba(0, 0, 0, 0.85);
+  color-scheme: dark;
+}
+
+/* Ambient pearl canvas with restrained, diffused pastel lighting */
+.pw-ambient-canvas {
+  background-color: var(--pw-bg-pearl);
+  background-image:
+    radial-gradient(62% 52% at 12% 8%, var(--pw-ambient-1) 0%, transparent 70%),
+    radial-gradient(56% 52% at 88% 14%, var(--pw-ambient-2) 0%, transparent 72%),
+    radial-gradient(52% 48% at 72% 90%, var(--pw-ambient-3) 0%, transparent 72%);
+  color: var(--pw-text-primary);
+  transition: background-color 600ms ease, color 260ms ease;
+}
+
+/* Lightweight translucent main stage: lets pastel ambient gradients shine through without full-viewport GPU blur */
+.pw-glass-stage {
+  background: color-mix(in srgb, #ffffff calc(var(--pw-glass-alpha) * 44%), transparent);
+  border: 1px solid var(--pw-border-glass);
+  box-shadow: var(--pw-inner-highlight), var(--pw-shadow-glass);
+  transition: background-color var(--pw-motion-duration) var(--pw-motion-ease);
+}
+
+[data-theme="dark"] .pw-glass-stage,
+[data-theme="amoled"] .pw-glass-stage {
+  background: rgba(18, 18, 28, 0.56);
+}
+
+/* Frosted glass surface (used for compact shell chrome: sidebar, drawers) */
+.pw-glass-panel {
+  background: var(--pw-surface-panel);
+  backdrop-filter: blur(var(--pw-glass-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--pw-glass-blur)) saturate(145%);
+  border: 1px solid var(--pw-border-glass);
+  box-shadow: var(--pw-inner-highlight), var(--pw-shadow-glass);
+  transition:
+    background-color var(--pw-motion-duration) var(--pw-motion-ease),
+    border-color var(--pw-motion-duration) var(--pw-motion-ease),
+    transform var(--pw-motion-duration) var(--pw-motion-ease);
+}
+
+.pw-glass-dock {
+  background: var(--pw-surface-panel);
+  backdrop-filter: blur(calc(var(--pw-glass-blur) + 4px)) saturate(155%);
+  -webkit-backdrop-filter: blur(calc(var(--pw-glass-blur) + 4px)) saturate(155%);
+  border: 1px solid var(--pw-border-glass);
+  box-shadow: var(--pw-inner-highlight), var(--pw-shadow-dock);
+}
+
+/* Lightweight translucent card (no per-card backdrop-filter to preserve 60fps scrolling) */
+.pw-glass-card {
+  background: var(--pw-surface-card);
+  border: 1px solid var(--pw-border-glass);
+  box-shadow: var(--pw-inner-highlight), 0 8px 24px -12px rgba(48, 43, 64, 0.09);
+  transition:
+    background-color var(--pw-motion-duration) var(--pw-motion-ease),
+    transform var(--pw-motion-duration) var(--pw-motion-ease),
+    box-shadow var(--pw-motion-duration) var(--pw-motion-ease);
+}
+
+.pw-glass-card:hover {
+  background: var(--pw-surface-card-hover);
+  box-shadow: var(--pw-inner-highlight), 0 12px 28px -12px rgba(48, 43, 64, 0.14);
+}
+
+.pw-glass-pill {
+  background: var(--pw-surface-pill);
+  border: 1px solid var(--pw-border-subtle);
+}
+
+.pw-btn-primary {
+  background: var(--pw-accent);
+  color: #ffffff;
+  box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--pw-accent) 55%, transparent);
+  transition: transform 140ms var(--pw-motion-ease), opacity 140ms ease;
+}
+
+.pw-btn-primary:hover {
+  opacity: 0.94;
+}
+
+.pw-btn-primary:active {
+  transform: scale(0.97);
+}
+
+.pw-focus-ring:focus-visible {
+  outline: 2px solid var(--pw-accent);
+  outline-offset: 2px;
+}
+
+/* Balanced Glass (default): blur on compact floating dock only, lightweight translucent panels elsewhere */
+[data-glass-profile="balanced"] .pw-glass-panel {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: color-mix(in srgb, var(--pw-bg-pearl) 72%, rgba(255, 255, 255, 0.88));
+}
+
+[data-theme="dark"][data-glass-profile="balanced"] .pw-glass-panel,
+[data-theme="amoled"][data-glass-profile="balanced"] .pw-glass-panel {
+  background: rgba(24, 24, 36, 0.84);
+}
+
+/* Eco Glass / Low-Performance / Battery Saver: zero backdrop-filter, minimal GPU compositing */
+[data-glass-profile="eco"] .pw-glass-panel,
+[data-glass-profile="eco"] .pw-glass-dock,
+[data-low-perf="true"] .pw-glass-panel,
+[data-low-perf="true"] .pw-glass-dock {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: color-mix(in srgb, var(--pw-bg-pearl) 84%, #ffffff);
+}
+
+[data-theme="dark"][data-glass-profile="eco"] .pw-glass-panel,
+[data-theme="dark"][data-glass-profile="eco"] .pw-glass-dock,
+[data-theme="amoled"][data-glass-profile="eco"] .pw-glass-panel,
+[data-theme="amoled"][data-glass-profile="eco"] .pw-glass-dock,
+[data-theme="dark"][data-low-perf="true"] .pw-glass-panel,
+[data-theme="dark"][data-low-perf="true"] .pw-glass-dock {
+  background: #171722;
+}
+
+/* Reduced motion */
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Range slider styled for Soft Light Dynamic Glass */
+input[type="range"].pw-slider {
+  accent-color: var(--pw-progress-fill);
+  cursor: pointer;
+}

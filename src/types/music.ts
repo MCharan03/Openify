@@ -1,6 +1,8 @@
 export type SourceKind =
   | 'local'
   | 'audius'
+  | 'jamendo'
+  | 'soundcloud'
   | 'opensubsonic'
   | 'jellyfin'
   | 'internet_archive'
@@ -116,6 +118,59 @@ export interface RemoteTrackResult {
   streamUrl: string;
   genre: string | null;
   isStreamable: boolean;
+  availability?: string | null;
+  isExactRecording?: boolean;
+}
+
+export interface ProviderCapability {
+  provider: string;
+  displayName: string;
+  fullTrackPlayback: boolean;
+  previewOnly: boolean;
+  liveRadio: boolean;
+  authRequired: boolean;
+  subscriptionRequired: boolean;
+  audioQuality: string;
+  nativeDspCompatible: boolean;
+  restrictions: string;
+  enabled: boolean;
+}
+
+export interface HybridRecommendationItem {
+  id: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  mbid: string | null;
+  availability: 'playable_local' | 'playable_remote' | 'unavailable';
+  sourceLabel: string;
+  reason: string;
+  localTrack: Track | null;
+  remoteTrack: RemoteTrackResult | null;
+}
+
+export interface HybridMix {
+  id: string;
+  title: string;
+  subtitle: string;
+  reason: string;
+  source: string;
+  items: HybridRecommendationItem[];
+}
+
+export interface RecommendedArtist {
+  name: string;
+  mbid: string | null;
+  reason: string;
+  localTrackCount: number;
+  artworkPath: string | null;
+}
+
+export interface HybridRecommendationsResult {
+  mixes: HybridMix[];
+  recommendedArtists: RecommendedArtist[];
+  cloudEnabled: boolean;
+  cloudStatus: string;
 }
 
 export interface RemoteArtistResult {
@@ -175,11 +230,23 @@ export interface LyricsResult {
 }
 
 export interface AppPreferences {
-  theme: 'dark' | 'light' | 'amoled';
+  theme: 'soft-light-glass' | 'light' | 'dark' | 'amoled';
   closeToTray: boolean;
   destroyWebviewOnTray: boolean;
   autostartWindows: boolean;
   lyricOffsetMs: number;
+  glassIntensity: number;
+  glassProfile: 'full' | 'balanced' | 'eco';
+  dynamicColors: boolean;
+  transparency: number;
+  animationIntensity: 'full' | 'normal' | 'reduced' | 'off';
+  batterySaver: boolean;
+  lowPerformanceMode: boolean;
+  listenbrainzEnabled: boolean;
+  listenbrainzToken: string | null;
+  listenbrainzUsername: string | null;
+  jamendoClientId: string | null;
+  soundcloudClientId: string | null;
 }
 
 export interface ListeningStats {

@@ -1,60 +1,75 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
-  BarChart3,
-  Flame,
+  CheckCircle2,
+  Copy,
+  Disc3,
   FolderPlus,
   Globe,
-  Maximize2,
-  Moon,
-  Music2,
-  Pause,
+  HardDrive,
+  Heart,
+  Info,
+  LayoutGrid,
+  List,
   Play,
   Radio,
+  RefreshCw,
   Search as SearchIcon,
+  Shield,
+  Sliders,
   Sparkles,
-  Sun,
   Trash2,
+  Zap,
 } from 'lucide-react';
-import { Sidebar, type NavSection } from './components/Sidebar';
-import { TrackList } from './components/TrackList';
-import { PlayerBar } from './components/PlayerBar';
-import { QueueDrawer } from './components/QueueDrawer';
+import { ArtworkImg } from './components/ArtworkImg';
 import { EqPanel } from './components/EqPanel';
 import { LyricsDrawer } from './components/LyricsDrawer';
+import { MiniPlayer } from './components/MiniPlayer';
 import { NowPlayingFull } from './components/NowPlayingFull';
-import { ArtworkImg } from './components/ArtworkImg';
-import { formatDuration, isTauriRuntime, musicApi } from './services/api';
+import { PlayerBar } from './components/PlayerBar';
+import { QueueDrawer } from './components/QueueDrawer';
+import { type NavSection, Sidebar } from './components/Sidebar';
+import { TitleBar } from './components/TitleBar';
+import { TrackList } from './components/TrackList';
+import { formatDuration, isTauriRuntime, musicApi, resolveArtworkSrc } from './services/api';
+import { DynamicThemeEngine } from './services/dynamicThemeEngine';
 import type {
   AlbumSummary,
   AppPreferences,
   ArtistSummary,
   AudioDeviceInfo,
-  EqConfig,
+  HybridMix,
+  HybridRecommendationsResult,
   ListeningStats,
   LyricsResult,
   PlaybackStateSnapshot,
   Playlist,
-  RecommendationMix,
+  ProviderCapability,
   RemoteArtistResult,
   RemoteTrackResult,
-  ScanSummary,
   Track,
   UnifiedSearchResults,
 } from './types/music';
 
-const DEFAULT_EQ: EqConfig = {
-  enabled: false,
-  preset: 'Flat',
-  preampDb: 0,
-  bassBoostDb: 0,
-  bandsDb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  normalizeVolume: false,
-  playbackSpeed: 1.0,
-  crossfadeMs: 0,
-  balance: 0,
-  mono: false,
+const DEFAULT_PREFS: AppPreferences = {
+  theme: 'soft-light-glass',
+  closeToTray: true,
+  destroyWebviewOnTray: false,
+  autostartWindows: false,
+  lyricOffsetMs: 0,
+  glassIntensity: 0.75,
+  glassProfile: 'balanced',
+  dynamicColors: true,
+  transparency: 0.82,
+  animationIntensity: 'normal',
+  batterySaver: false,
+  lowPerformanceMode: false,
+  listenbrainzEnabled: false,
+  listenbrainzToken: null,
+  listenbrainzUsername: null,
+  jamendoClientId: null,
+  soundcloudClientId: null,
 };
 
 const INITIAL_PLAYBACK: PlaybackStateSnapshot = {
@@ -62,7 +77,7 @@ const INITIAL_PLAYBACK: PlaybackStateSnapshot = {
   currentTrack: null,
   positionMs: 0,
   durationMs: 0,
-  volume: 0.8,
+  volume: 0.85,
   muted: false,
   buffering: false,
   bufferedBytes: 0,
@@ -72,404 +87,438 @@ const INITIAL_PLAYBACK: PlaybackStateSnapshot = {
   queueIndex: null,
   activeDevice: null,
   lastError: null,
-  spectrum: [],
-  dsp: DEFAULT_EQ,
+  spectrum: new Array(16).fill(0),
+  dsp: {
+    enabled: false,
+    preset: 'Flat',
+    preampDb: 0,
+    bassBoostDb: 0,
+    bandsDb: new Array(10).fill(0),
+    normalizeVolume: true,
+    playbackSpeed: 1.0,
+    crossfadeMs: 0,
+    balance: 0,
+    mono: false,
+  },
 };
 
-const DEFAULT_PREFS: AppPreferences = {
-  theme: 'dark',
-  closeToTray: true,
-  destroyWebviewOnTray: false,
-  autostartWindows: false,
-  lyricOffsetMs: 0,
-};
+function getGreeting(): string {
+  const hr = new Date().getHours();
+  if (hr < 12) return 'Good morning';
+  if (hr < 17) return 'Good afternoon';
+  return 'Good evening';
+}
 
-const TRENDING_GENRES = ['All', 'Electronic', 'Hip-Hop/Rap', 'Rock', 'Pop', 'Ambient', 'Lo-Fi'];
-const REGIONAL_LANGS = ['Kannada', 'Telugu', 'Hindi', 'Tamil', 'English'];
+function remoteToTrack(rt: RemoteTrackResult, idx: number): Track {
+  return {
+    id: -(idx + 1 + Math.floor(Math.random() * 100000)),
+    sourceKind: rt.sourceKind,
+    externalId: rt.externalId,
+    filePath: rt.streamUrl,
+    fileHash: null,
+    title: rt.title,
+    artist: rt.artist,
+    album: rt.album ?? (rt.sourceKind === 'radio_browser' ? 'Live Radio' : rt.sourceKind),
+    albumArtist: null,
+    genre: rt.genre,
+    year: null,
+    trackNumber: null,
+    discNumber: null,
+    durationMs: rt.durationMs,
+    sampleRate: null,
+    bitrate: null,
+    codec: rt.sourceKind === 'radio_browser' ? 'LIVE' : 'STREAM',
+    artworkPath: rt.artworkUrl,
+    liked: false,
+    playCount: 0,
+    addedAt: 0,
+    modifiedAt: 0,
+  };
+}
 
 export function App() {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [nav, setNav] = useState<NavSection>({ kind: 'home' });
-  const [queueOpen, setQueueOpen] = useState(false);
-  const [eqOpen, setEqOpen] = useState(false);
-  const [lyricsOpen, setLyricsOpen] = useState(false);
-  const [fullScreen, setFullScreen] = useState(false);
-  const [miniMode, setMiniMode] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [playback, setPlayback] = useState<PlaybackStateSnapshot>(INITIAL_PLAYBACK);
+  const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
 
   const [tracks, setTracks] = useState<Track[]>([]);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
   const [artists, setArtists] = useState<ArtistSummary[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [playlistTracks, setPlaylistTracks] = useState<Track[]>([]);
-  const [likedTracks, setLikedTracks] = useState<Track[]>([]);
   const [recentTracks, setRecentTracks] = useState<Track[]>([]);
-  const [mixes, setMixes] = useState<RecommendationMix[]>([]);
+  const [recentlyAdded, setRecentlyAdded] = useState<Track[]>([]);
+  const [likedTracks, setLikedTracks] = useState<Track[]>([]);
+  const [playlistTracks, setPlaylistTracks] = useState<Track[]>([]);
   const [watchedFolders, setWatchedFolders] = useState<string[]>([]);
-  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
-  const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
+  const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [hybridRecs, setHybridRecs] = useState<HybridRecommendationsResult | null>(null);
+  const [capabilities, setCapabilities] = useState<ProviderCapability[]>([]);
+  const [stats, setStats] = useState<ListeningStats | null>(null);
 
-  const [trendingGenre, setTrendingGenre] = useState('All');
-  const [trendingTracks, setTrendingTracks] = useState<RemoteTrackResult[]>([]);
-  const [regionalLang, setRegionalLang] = useState('Kannada');
-  const [regionalStations, setRegionalStations] = useState<RemoteTrackResult[]>([]);
-  const [listeningStats, setListeningStats] = useState<ListeningStats | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchFilter, setSearchFilter] = useState<'all' | 'songs' | 'artists' | 'albums' | 'playlists'>('all');
+  const [searchHistory, setSearchHistory] = useState<string[]>([]);
+  const [unifiedSearch, setUnifiedSearch] = useState<UnifiedSearchResults | null>(null);
+  const [searching, setSearching] = useState(false);
+
+  const [audiusTrending, setAudiusTrending] = useState<RemoteTrackResult[]>([]);
+  const [exploreGenre, setExploreGenre] = useState<string>('All');
+  const [radioLang, setRadioLang] = useState<string>('kannada');
+  const [radioStations, setRadioStations] = useState<RemoteTrackResult[]>([]);
   const [remoteArtist, setRemoteArtist] = useState<RemoteArtistResult | null>(null);
   const [remoteArtistTracks, setRemoteArtistTracks] = useState<RemoteTrackResult[]>([]);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchHistory, setSearchHistory] = useState<string[]>([]);
-  const [unifiedResults, setUnifiedResults] = useState<UnifiedSearchResults | null>(null);
-  const [searchFilter, setSearchFilter] = useState<'all' | 'local' | 'online' | 'artists'>('all');
-  const [libraryTab, setLibraryTab] = useState<'tracks' | 'albums' | 'artists'>('tracks');
+  const [libraryView, setLibraryView] = useState<'list' | 'grid'>('list');
+  const [librarySort, setLibrarySort] = useState<'title' | 'artist' | 'recent' | 'plays'>('title');
+  const [settingsTab, setSettingsTab] = useState<
+    'appearance' | 'audio' | 'services' | 'recommendations' | 'storage' | 'performance' | 'about'
+  >('appearance');
 
-  const [playback, setPlayback] = useState<PlaybackStateSnapshot>(INITIAL_PLAYBACK);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [eqOpen, setEqOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [fullOpen, setFullOpen] = useState(false);
+  const [miniMode, setMiniMode] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [scanning, setScanning] = useState(false);
-  const [lastScan, setLastScan] = useState<ScanSummary | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
 
   const refreshLibrary = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    setLoading(true);
+    setLoadingLibrary(true);
     try {
-      const [t, al, ar, pl, lk, rc, wf, dev, rec, sh, pf] = await Promise.all([
-        musicApi.listTracks(),
+      const [tr, al, ar, pl, rc, ra, lk, wf, dev, pr, hb, st, hist, caps] = await Promise.all([
+        musicApi.listTracks(500, 0),
         musicApi.listAlbums(),
         musicApi.listArtists(),
         musicApi.listPlaylists(),
+        musicApi.listRecentlyPlayed(30),
+        musicApi.listRecentlyAdded(24),
         musicApi.listLikedTracks(),
-        musicApi.listRecentlyPlayed(),
         musicApi.listWatchedFolders(),
         musicApi.listAudioDevices(),
-        musicApi.getRecommendations(),
-        musicApi.listSearchHistory(),
         musicApi.getPreferences(),
+        musicApi.getHybridRecommendations().catch(() => null),
+        musicApi.getListeningStats().catch(() => null),
+        musicApi.listSearchHistory().catch(() => []),
+        musicApi.getProviderCapabilities().catch(() => []),
       ]);
-      setTracks(t);
+      setTracks(tr);
       setAlbums(al);
       setArtists(ar);
       setPlaylists(pl);
-      setLikedTracks(lk);
       setRecentTracks(rc);
+      setRecentlyAdded(ra);
+      setLikedTracks(lk);
       setWatchedFolders(wf);
-      setAudioDevices(dev);
-      setMixes(rec);
-      setSearchHistory(sh);
-      setPrefs(pf);
+      setDevices(dev);
+      setPrefs({ ...DEFAULT_PREFS, ...pr });
+      if (hb) setHybridRecs(hb);
+      if (st) setStats(st);
+      setSearchHistory(hist);
+      setCapabilities(caps);
     } catch (err) {
-      setErrorMsg(String(err));
+      setStatusMessage(String(err));
     } finally {
-      setLoading(false);
+      setLoadingLibrary(false);
     }
   }, []);
 
   useEffect(() => {
-    refreshLibrary();
-    if (!isTauriRuntime()) return;
-    let unlisten: (() => void) | undefined;
-    listen<PlaybackStateSnapshot>('player://tick', (event) => {
-      setPlayback(event.payload);
-    }).then((fn) => {
-      unlisten = fn;
+    void refreshLibrary();
+    if (!isTauriRuntime()) {
+      DynamicThemeEngine.applyAppearance(
+        {
+          primaryAccent: '#6B5CE7',
+          secondaryAccent: '#4C8CE6',
+          ambient1: '#DCD2F3',
+          ambient2: '#DCEAF7',
+          ambient3: '#F5D5CB',
+          glassTint: 'rgba(255,255,255,0.74)',
+          progressColor: '#6B5CE7',
+          activeNav: 'rgba(220,210,243,0.58)',
+          buttonHighlight: 'rgba(107,92,231,0.14)',
+        },
+        DEFAULT_PREFS,
+      );
+      return;
+    }
+
+    musicApi.getPlaybackState().then(setPlayback).catch(() => undefined);
+    const unlistenPromise = listen<PlaybackStateSnapshot>('player://tick', (ev) => {
+      setPlayback(ev.payload);
     });
     return () => {
-      unlisten?.();
+      void unlistenPromise.then((u) => u());
     };
   }, [refreshLibrary]);
+
+  // DynamicThemeEngine: extract & smoothly transition palette when track artwork or prefs change
+  useEffect(() => {
+    const src = resolveArtworkSrc(playback.currentTrack?.artworkPath ?? null);
+    void DynamicThemeEngine.updateForTrack(src, prefs);
+  }, [playback.currentTrack?.artworkPath, prefs]);
+
+  // Fetch lyrics + optional opt-in ListenBrainz scrobble on track change
+  useEffect(() => {
+    const t = playback.currentTrack;
+    if (!t || !isTauriRuntime()) {
+      setLyrics(null);
+      return;
+    }
+    let active = true;
+    setLyricsLoading(true);
+    musicApi
+      .getLyrics(t.title, t.artist, t.album, Math.round(t.durationMs / 1000))
+      .then((res) => {
+        if (active) setLyrics(res);
+      })
+      .catch(() => {
+        if (active) setLyrics(null);
+      })
+      .finally(() => {
+        if (active) setLyricsLoading(false);
+      });
+
+    if (prefs.listenbrainzEnabled && prefs.listenbrainzToken && t.sourceKind !== 'radio_browser') {
+      void musicApi.submitListenBrainzScrobble(t.artist, t.title, t.album).catch(() => undefined);
+    }
+    return () => {
+      active = false;
+    };
+  }, [playback.currentTrack?.id, playback.currentTrack?.title, prefs.listenbrainzEnabled, prefs.listenbrainzToken]);
+
+  // Debounced unified search
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setUnifiedSearch(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
+      try {
+        const res = await musicApi.searchUnified(trimmed, true, true);
+        if (!cancelled) {
+          setUnifiedSearch(res);
+          const hist = await musicApi.listSearchHistory().catch(() => []);
+          if (!cancelled) setSearchHistory(hist);
+        }
+      } catch (err) {
+        if (!cancelled) setStatusMessage(String(err));
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
+  // Explore & regional radio loaders
+  useEffect(() => {
+    if (!isTauriRuntime() || nav.kind !== 'explore') return;
+    const g = exploreGenre === 'All' ? undefined : exploreGenre;
+    musicApi.getAudiusTrending(g, 20, 0).then(setAudiusTrending).catch(() => undefined);
+    musicApi.getRegionalRadio(radioLang).then(setRadioStations).catch(() => undefined);
+  }, [nav.kind, exploreGenre, radioLang]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || nav.kind !== 'playlist') return;
+    musicApi.listPlaylistTracks(nav.id).then(setPlaylistTracks).catch(() => undefined);
+  }, [nav]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || nav.kind !== 'remote_artist') return;
+    musicApi
+      .getAudiusArtistTracks(nav.userId)
+      .then(([artist, list]) => {
+        setRemoteArtist(artist);
+        setRemoteArtistTracks(list);
+      })
+      .catch(() => undefined);
+  }, [nav]);
+
+  const handleAddFolder = async () => {
+    if (!isTauriRuntime()) return;
+    const selected = await openDialog({ directory: true, multiple: false, title: 'Select Music Folder' });
+    if (typeof selected === 'string') {
+      setStatusMessage(`Scanning ${selected}...`);
+      try {
+        const sum = await musicApi.scanFolder(selected);
+        setStatusMessage(`Indexed ${sum.added} new, ${sum.updated} updated (${sum.scannedFiles} files)`);
+        await refreshLibrary();
+      } catch (err) {
+        setStatusMessage(String(err));
+      }
+    }
+  };
+
+  const handlePlayQueue = async (list: Track[], index: number) => {
+    if (!isTauriRuntime()) return;
+    await musicApi.playQueue(list, index);
+    const snap = await musicApi.getPlaybackState();
+    setPlayback(snap);
+  };
+
+  const handlePlayRemote = async (list: RemoteTrackResult[], index: number) => {
+    const mapped = list.map((rt, i) => remoteToTrack(rt, i));
+    await handlePlayQueue(mapped, index);
+  };
+
+  const handlePlayHybridMix = async (mix: HybridMix) => {
+    const playable: Track[] = [];
+    mix.items.forEach((item, idx) => {
+      if (item.localTrack) playable.push(item.localTrack);
+      else if (item.remoteTrack) playable.push(remoteToTrack(item.remoteTrack, idx));
+    });
+    if (playable.length === 0) {
+      setStatusMessage('This mix currently has metadata-only entries with no playable source connected.');
+      return;
+    }
+    await handlePlayQueue(playable, 0);
+  };
+
+  const handleToggleLike = async (trackId: number) => {
+    if (!isTauriRuntime() || trackId < 0) return;
+    await musicApi.toggleLikeTrack(trackId);
+    await refreshLibrary();
+  };
+
+  const handleCreatePlaylist = async () => {
+    if (!isTauriRuntime()) return;
+    const name = window.prompt('New playlist name:');
+    if (name && name.trim()) {
+      await musicApi.createPlaylist(name.trim());
+      await refreshLibrary();
+    }
+  };
+
+  const savePrefs = async (next: AppPreferences) => {
+    setPrefs(next);
+    if (isTauriRuntime()) {
+      await musicApi.setPreferences(next);
+    }
+  };
+
+  const handleCycleTheme = () => {
+    const order: AppPreferences['theme'][] = ['soft-light-glass', 'light', 'dark', 'amoled'];
+    const idx = order.indexOf(prefs.theme);
+    const nextTheme = order[(idx + 1) % order.length];
+    void savePrefs({ ...prefs, theme: nextTheme });
+  };
+
+  const sortedLibraryTracks = useMemo(() => {
+    const copy = [...tracks];
+    if (librarySort === 'title') copy.sort((a, b) => a.title.localeCompare(b.title));
+    else if (librarySort === 'artist') copy.sort((a, b) => a.artist.localeCompare(b.artist));
+    else if (librarySort === 'recent') copy.sort((a, b) => b.addedAt - a.addedAt);
+    else if (librarySort === 'plays') copy.sort((a, b) => b.playCount - a.playCount);
+    return copy;
+  }, [tracks, librarySort]);
 
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      const isInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-      if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if (e.code === 'Space') {
         e.preventDefault();
+        if (playback.status === 'playing') void musicApi.pause();
+        else void musicApi.resume();
+      } else if (e.ctrlKey && e.code === 'ArrowRight') {
+        void musicApi.next();
+      } else if (e.ctrlKey && e.code === 'ArrowLeft') {
+        void musicApi.previous();
+      } else if (e.ctrlKey && e.key === '1') {
+        setNav({ kind: 'home' });
+      } else if (e.ctrlKey && e.key === '2') {
+        setNav({ kind: 'explore' });
+      } else if (e.ctrlKey && e.key === '3') {
         setNav({ kind: 'search' });
-        setTimeout(() => searchInputRef.current?.focus(), 50);
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'e') {
-        e.preventDefault();
+      } else if (e.ctrlKey && e.key === '4') {
+        setNav({ kind: 'library' });
+      } else if (e.ctrlKey && e.key === '5') {
+        setNav({ kind: 'recent' });
+      } else if (e.ctrlKey && e.key === '6') {
+        setNav({ kind: 'liked' });
+      } else if (e.ctrlKey && e.key === '7') {
+        setNav({ kind: 'stats' });
+      } else if (e.ctrlKey && e.key === ',') {
+        setNav({ kind: 'settings' });
+      } else if (e.ctrlKey && (e.key === 'e' || e.key === 'E')) {
         setEqOpen((v) => !v);
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
-        e.preventDefault();
+        setQueueOpen(false);
+        setLyricsOpen(false);
+      } else if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
         setLyricsOpen((v) => !v);
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'm') {
-        e.preventDefault();
+        setQueueOpen(false);
+        setEqOpen(false);
+      } else if (e.ctrlKey && (e.key === 'q' || e.key === 'Q')) {
+        setQueueOpen((v) => !v);
+        setEqOpen(false);
+        setLyricsOpen(false);
+      } else if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
+        setFullOpen((v) => !v);
+      } else if (e.ctrlKey && (e.key === 'm' || e.key === 'M')) {
         setMiniMode((v) => !v);
-      } else if (!isInput && e.code === 'Space' && isTauriRuntime()) {
-        e.preventDefault();
-        if (playback.status === 'playing') musicApi.pause();
-        else musicApi.resume();
+      } else if (e.ctrlKey && (e.key === 't' || e.key === 'T')) {
+        handleCycleTheme();
+      } else if (e.ctrlKey && (e.key === 'g' || e.key === 'G')) {
+        const order: AppPreferences['glassProfile'][] = ['full', 'balanced', 'eco'];
+        const next = order[(order.indexOf(prefs.glassProfile ?? 'balanced') + 1) % order.length];
+        void savePrefs({ ...prefs, glassProfile: next });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [playback.status]);
 
-  // Fetch lyrics when lyrics drawer is open and track changes
-  useEffect(() => {
-    const cur = playback.currentTrack;
-    if (!lyricsOpen || !cur || !isTauriRuntime()) return;
-    setLyricsLoading(true);
-    musicApi
-      .getLyrics(cur.title, cur.artist, cur.album, Math.round(cur.durationMs / 1000))
-      .then(setLyrics)
-      .catch(() => setLyrics(null))
-      .finally(() => setLyricsLoading(false));
-  }, [lyricsOpen, playback.currentTrack?.title, playback.currentTrack?.artist]);
-
-  useEffect(() => {
-    if (nav.kind === 'playlist' && isTauriRuntime()) {
-      musicApi.listPlaylistTracks(nav.id).then(setPlaylistTracks).catch((e) => setErrorMsg(String(e)));
-    }
-    if (nav.kind === 'explore' && isTauriRuntime()) {
-      setLoading(true);
-      Promise.all([
-        musicApi
-          .getAudiusTrending(trendingGenre === 'All' ? undefined : trendingGenre, 20, 0)
-          .catch(() => [] as RemoteTrackResult[]),
-        musicApi
-          .getRegionalRadio(regionalLang)
-          .catch(() => [] as RemoteTrackResult[]),
-      ])
-        .then(([tr, rb]) => {
-          setTrendingTracks(tr);
-          setRegionalStations(rb);
-        })
-        .finally(() => setLoading(false));
-    }
-    if (nav.kind === 'stats' && isTauriRuntime()) {
-      musicApi.getListeningStats().then(setListeningStats).catch((e) => setErrorMsg(String(e)));
-    }
-    if (nav.kind === 'remote_artist' && isTauriRuntime()) {
-      setLoading(true);
-      musicApi
-        .getAudiusArtistTracks(nav.userId)
-        .then(([art, list]) => {
-          setRemoteArtist(art);
-          setRemoteArtistTracks(list);
-        })
-        .catch((e) => setErrorMsg(String(e)))
-        .finally(() => setLoading(false));
-    }
-  }, [nav, trendingGenre, regionalLang]);
-
-  // Unified debounced search
-  useEffect(() => {
-    if (nav.kind !== 'search') return;
-    const handle = setTimeout(async () => {
-      if (!searchQuery.trim()) {
-        setUnifiedResults(null);
-        return;
-      }
-      setLoading(true);
-      try {
-        if (isTauriRuntime()) {
-          const res = await musicApi.searchUnified(searchQuery, true, true);
-          setUnifiedResults(res);
-          musicApi.listSearchHistory().then(setSearchHistory).catch(() => {});
-        } else {
-          const r = await fetch(
-            `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
-              searchQuery
-            )}&app_name=PulseWavePlayer&limit=15`
-          );
-          const json = r.ok ? await r.json() : { data: [] };
-          setUnifiedResults({
-            query: searchQuery,
-            localTracks: [],
-            remoteTracks: (json.data ?? []).map((t: any) => ({
-              sourceKind: 'audius',
-              externalId: t.id,
-              title: t.title,
-              artist: t.user?.name ?? 'Unknown Artist',
-              album: null,
-              durationMs: (t.duration ?? 0) * 1000,
-              artworkUrl: t.artwork?.['480x480'] ?? t.artwork?.['150x150'] ?? null,
-              streamUrl: `https://api.audius.co/v1/tracks/${t.id}/stream?app_name=PulseWavePlayer`,
-              genre: t.genre ?? null,
-              isStreamable: true,
-            })),
-            remoteArtists: [],
-            remotePlaylists: [],
-            providerStatuses: [{ provider: 'audius', available: r.ok, message: 'Public API' }],
-          });
-        }
-      } catch (err) {
-        setErrorMsg(String(err));
-      } finally {
-        setLoading(false);
-      }
-    }, 280);
-    return () => clearTimeout(handle);
-  }, [searchQuery, nav.kind]);
-
-  const handlePlayQueue = async (queue: Track[], startIndex: number) => {
-    if (!isTauriRuntime()) return;
-    try {
-      await musicApi.playQueue(queue, startIndex);
-      setPlayback(await musicApi.getPlaybackState());
-    } catch (err) {
-      setErrorMsg(String(err));
-    }
-  };
-
-  const handlePlayRemote = async (item: RemoteTrackResult) => {
-    if (!isTauriRuntime()) return;
-    try {
-      const resolvedUrl = await musicApi.resolveRemoteStreamUrl(item.sourceKind, item.externalId);
-      const tempTrack: Track = {
-        id: -1,
-        sourceKind: item.sourceKind,
-        externalId: item.externalId,
-        filePath: resolvedUrl,
-        fileHash: null,
-        title: item.title,
-        artist: item.artist,
-        album: item.album ?? `${item.sourceKind.toUpperCase()} Stream`,
-        albumArtist: null,
-        genre: item.genre,
-        year: null,
-        trackNumber: null,
-        discNumber: null,
-        durationMs: item.durationMs,
-        sampleRate: null,
-        bitrate: null,
-        codec: 'STREAM',
-        artworkPath: item.artworkUrl,
-        liked: false,
-        playCount: 0,
-        addedAt: 0,
-        modifiedAt: 0,
-      };
-      await handlePlayQueue([tempTrack], 0);
-    } catch (err) {
-      setErrorMsg(String(err));
-    }
-  };
-
-  const handleToggleLike = async (trackId: number) => {
-    if (!isTauriRuntime() || trackId <= 0) return;
-    try {
-      await musicApi.toggleLikeTrack(trackId);
-      await refreshLibrary();
-    } catch (err) {
-      setErrorMsg(String(err));
-    }
-  };
-
-  const handleAddFolder = async () => {
-    if (!isTauriRuntime()) return;
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === 'string') {
-      setScanning(true);
-      try {
-        const res = await musicApi.scanFolder(selected);
-        setLastScan(res);
-        await refreshLibrary();
-      } catch (err) {
-        setErrorMsg(String(err));
-      } finally {
-        setScanning(false);
-      }
-    }
-  };
-
-  const handleCreatePlaylist = async () => {
-    if (!isTauriRuntime()) return;
-    const name = window.prompt('New playlist name:');
-    if (!name?.trim()) return;
-    try {
-      const pl = await musicApi.createPlaylist(name.trim());
-      await refreshLibrary();
-      setNav({ kind: 'playlist', id: pl.id, name: pl.name });
-    } catch (err) {
-      setErrorMsg(String(err));
-    }
-  };
-
-  const updatePrefs = async (next: AppPreferences) => {
-    setPrefs(next);
-    if (isTauriRuntime()) {
-      await musicApi.setPreferences(next).catch((e) => setErrorMsg(String(e)));
-    }
-  };
-
-  const albumTracks = useMemo(() => {
-    if (nav.kind !== 'album') return [];
-    return tracks.filter(
-      (t) => t.album === nav.album && (t.albumArtist ?? t.artist) === nav.artist
-    );
-  }, [nav, tracks]);
-
-  const artistTracks = useMemo(() => {
-    if (nav.kind !== 'artist') return [];
-    return tracks.filter((t) => t.artist === nav.artist);
-  }, [nav, tracks]);
-
-  // Compact Mini-Player view
   if (miniMode) {
-    const cur = playback.currentTrack;
     return (
-      <div className="h-screen w-screen bg-zinc-950 text-zinc-100 flex items-center justify-between px-4 gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <ArtworkImg
-            src={cur?.artworkPath ?? null}
-            alt="cover"
-            className="w-12 h-12 rounded-md object-cover shrink-0"
-            iconClassName="w-5 h-5 text-zinc-600"
-          />
-          <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{cur?.title ?? 'PulseWave Mini'}</div>
-            <div className="text-xs text-zinc-400 truncate">{cur?.artist ?? 'Idle'}</div>
-          </div>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            onClick={() =>
-              isTauriRuntime() &&
-              (playback.status === 'playing' ? musicApi.pause() : musicApi.resume())
-            }
-            className="w-9 h-9 rounded-full bg-emerald-500 text-zinc-950 flex items-center justify-center"
-          >
-            {playback.status === 'playing' ? (
-              <Pause className="w-4 h-4 fill-current" />
-            ) : (
-              <Play className="w-4 h-4 fill-current ml-0.5" />
-            )}
-          </button>
-          <button
-            onClick={() => setMiniMode(false)}
-            title="Restore full view"
-            className="p-2 rounded-md bg-zinc-900 text-zinc-300 hover:text-white"
-          >
-            <Maximize2 className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
+      <MiniPlayer
+        state={playback}
+        alwaysOnTop={alwaysOnTop}
+        onToggleAlwaysOnTop={() => {
+          const next = !alwaysOnTop;
+          setAlwaysOnTop(next);
+          if (isTauriRuntime()) void musicApi.windowSetAlwaysOnTop(next);
+        }}
+        onTogglePlay={() => (playback.status === 'playing' ? void musicApi.pause() : void musicApi.resume())}
+        onNext={() => void musicApi.next()}
+        onPrevious={() => void musicApi.previous()}
+        onExpand={() => setMiniMode(false)}
+      />
     );
   }
 
-  const isLight = prefs.theme === 'light';
-  const isAmoled = prefs.theme === 'amoled';
-
   return (
-    <div
-      className={`h-screen w-screen flex flex-col ${
-        isLight
-          ? 'bg-zinc-100 text-zinc-900'
-          : isAmoled
-            ? 'bg-black text-zinc-100'
-            : 'bg-zinc-950 text-zinc-100'
-      }`}
-    >
-      <div className="flex-1 flex min-h-0">
+    <div className="h-screen w-screen pw-ambient-canvas flex flex-col overflow-hidden select-none">
+      <TitleBar
+        searchQuery={searchQuery}
+        onSearchChange={(q) => {
+          setSearchQuery(q);
+          if (q.trim() && nav.kind !== 'search') setNav({ kind: 'search' });
+        }}
+        onFocusSearch={() => setNav({ kind: 'search' })}
+        prefs={prefs}
+        onCycleTheme={handleCycleTheme}
+        onOpenFolder={handleAddFolder}
+      />
+
+      <div className="flex-1 flex gap-3 px-3 pb-3 min-h-0 overflow-hidden">
         <Sidebar
           collapsed={sidebarCollapsed}
-          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           active={nav}
           onNavigate={setNav}
           playlists={playlists}
@@ -477,264 +526,203 @@ export function App() {
         />
 
         <main
-          className={`flex-1 overflow-y-auto p-6 ${
-            isLight ? 'bg-zinc-50' : 'bg-gradient-to-b from-zinc-900/70 to-zinc-950'
-          }`}
+          aria-label="Main workspace"
+          className="pw-glass-stage rounded-3xl flex-1 overflow-y-auto px-6 py-5 space-y-7 min-w-0"
         >
-          {(errorMsg || playback.lastError) && (
-            <div className="mb-4 px-4 py-2.5 rounded-lg bg-red-950/60 border border-red-800/70 text-red-200 text-sm flex items-center justify-between">
-              <span>{errorMsg ?? playback.lastError}</span>
-              <button onClick={() => setErrorMsg(null)} className="text-xs underline ml-4">
+          {statusMessage && (
+            <div className="pw-glass-card rounded-2xl px-4 py-2.5 text-xs flex items-center justify-between">
+              <span>{statusMessage}</span>
+              <button
+                onClick={() => setStatusMessage(null)}
+                className="font-semibold hover:underline cursor-pointer"
+                style={{ color: 'var(--pw-accent)' }}
+              >
                 Dismiss
               </button>
             </div>
           )}
 
+          {/* HOME */}
           {nav.kind === 'home' && (
             <div className="space-y-8">
-              <div className="flex flex-wrap items-center justify-between gap-4">
+              <section className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h1 className="text-2xl font-bold tracking-tight">Welcome to PulseWave</h1>
-                  <p className="text-sm text-zinc-400 mt-1">
-                    Ad-free local &amp; authorized streaming player — {tracks.length} tracks indexed
+                  <h1 className="text-3xl font-bold tracking-tight">{getGreeting()}</h1>
+                  <p className="text-sm mt-1" style={{ color: 'var(--pw-text-secondary)' }}>
+                    {tracks.length} local tracks indexed · {hybridRecs?.cloudStatus ?? 'Ready'}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                {recentTracks[0] && (
                   <button
-                    onClick={() => {
-                      const order: AppPreferences['theme'][] = ['dark', 'amoled', 'light'];
-                      const next = order[(order.indexOf(prefs.theme) + 1) % order.length];
-                      updatePrefs({ ...prefs, theme: next });
-                    }}
-                    title={`Theme: ${prefs.theme} (click to cycle)`}
-                    className="px-2.5 py-2 rounded-lg bg-zinc-900/80 text-zinc-300 hover:text-white border border-zinc-800 inline-flex items-center gap-1.5 text-xs capitalize"
+                    onClick={() => void handlePlayQueue(recentTracks, 0)}
+                    className="pw-glass-card pw-focus-ring rounded-2xl p-2.5 pr-4 flex items-center gap-3 cursor-pointer"
                   >
-                    {isLight ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                    <span>{prefs.theme}</span>
+                    <div className="w-11 h-11 rounded-xl overflow-hidden shrink-0">
+                      <ArtworkImg src={recentTracks[0].artworkPath} alt={recentTracks[0].album} className="w-full h-full" />
+                    </div>
+                    <div className="text-left min-w-0 max-w-[200px]">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--pw-accent)' }}>
+                        Continue Listening
+                      </div>
+                      <div className="text-xs font-semibold truncate">{recentTracks[0].title}</div>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-muted)' }}>
+                        {recentTracks[0].artist}
+                      </div>
+                    </div>
+                    <Play className="w-4 h-4 fill-current shrink-0" style={{ color: 'var(--pw-accent)' }} />
                   </button>
+                )}
+              </section>
+
+              {/* Hybrid Daily Flow & Personalized Mixes */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4" style={{ color: 'var(--pw-accent)' }} />
+                    <h2 className="text-lg font-bold tracking-tight">Daily Flow &amp; Cloud Intelligence</h2>
+                  </div>
                   <button
-                    onClick={handleAddFolder}
-                    disabled={scanning}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 text-zinc-950 text-sm font-semibold hover:bg-emerald-400 transition-colors disabled:opacity-50"
+                    onClick={() => void refreshLibrary()}
+                    className="pw-glass-pill px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                   >
-                    <FolderPlus className="w-4 h-4" />
-                    {scanning ? 'Scanning...' : 'Add Music Folder'}
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Refresh Mixes</span>
                   </button>
                 </div>
-              </div>
 
-              {mixes.length > 0 && (
-                <section>
-                  <div className="flex items-center gap-2 mb-3">
-                    <Sparkles className="w-4 h-4 text-emerald-400" />
-                    <h2 className="text-lg font-semibold">Made For You</h2>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {mixes.map((mix) => (
-                      <div
-                        key={mix.id}
-                        className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800/80 flex items-center justify-between gap-4"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-base font-semibold">{mix.title}</div>
-                          <div className="text-xs text-zinc-400 mt-0.5">{mix.subtitle}</div>
-                          <div className="text-[11px] text-emerald-400/90 mt-1.5">{mix.reason}</div>
+                {hybridRecs && hybridRecs.mixes.length > 0 ? (
+                  <div className="grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))' }}>
+                    {hybridRecs.mixes.map((mix) => {
+                      const playableCount = mix.items.filter((i) => i.availability !== 'unavailable').length;
+                      return (
+                        <div key={mix.id} className="pw-glass-card rounded-3xl p-4 flex flex-col justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="pw-glass-pill text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full" style={{ color: 'var(--pw-accent)' }}>
+                                {mix.source === 'listenbrainz_hybrid' ? 'ListenBrainz CF' : 'Local Behavioral'}
+                              </span>
+                              <span className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                                {playableCount}/{mix.items.length} playable
+                              </span>
+                            </div>
+                            <h3 className="text-base font-bold pt-1">{mix.title}</h3>
+                            <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
+                              {mix.subtitle}
+                            </p>
+                            <p className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                              {mix.reason}
+                            </p>
+                          </div>
+                          <div className="flex items-center justify-between pt-2">
+                            <div className="text-[11px] truncate max-w-[180px]" style={{ color: 'var(--pw-text-muted)' }}>
+                              {mix.items[0] ? `${mix.items[0].title} · ${mix.items[0].artist}` : ''}
+                            </div>
+                            <button
+                              onClick={() => void handlePlayHybridMix(mix)}
+                              aria-label={`Play ${mix.title}`}
+                              className="pw-btn-primary pw-focus-ring w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <Play className="w-4 h-4 fill-current ml-0.5" />
+                            </button>
+                          </div>
                         </div>
-                        <button
-                          onClick={() => handlePlayQueue(mix.tracks, 0)}
-                          className="p-3 rounded-full bg-emerald-500 text-zinc-950 hover:bg-emerald-400 shrink-0"
-                          aria-label={`Play ${mix.title}`}
-                        >
-                          <Play className="w-4 h-4 fill-current" />
-                        </button>
-                      </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="pw-glass-card rounded-3xl p-6 text-sm" style={{ color: 'var(--pw-text-secondary)' }}>
+                    Add a local music folder or explore Audius / Radio Browser to generate your personalized Daily Flow and Regional Mixes.
+                  </div>
+                )}
+              </section>
+
+              {/* Recommended Artists */}
+              {hybridRecs && hybridRecs.recommendedArtists.length > 0 && (
+                <section className="space-y-3">
+                  <h2 className="text-lg font-bold tracking-tight">Recommended Artists</h2>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+                    {hybridRecs.recommendedArtists.map((ar) => (
+                      <button
+                        key={ar.name}
+                        onClick={() => setNav({ kind: 'artist', artist: ar.name })}
+                        className="pw-glass-card pw-focus-ring rounded-3xl p-3 text-center space-y-2 cursor-pointer"
+                      >
+                        <div className="w-20 h-20 mx-auto rounded-full overflow-hidden shadow-sm">
+                          <ArtworkImg src={ar.artworkPath} alt={ar.name} className="w-full h-full" />
+                        </div>
+                        <div className="text-xs font-semibold truncate">{ar.name}</div>
+                        <div className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                          {ar.localTrackCount} tracks
+                        </div>
+                      </button>
                     ))}
                   </div>
                 </section>
               )}
 
+              {/* Albums */}
               {albums.length > 0 && (
-                <section>
-                  <h2 className="text-lg font-semibold mb-3">Albums</h2>
+                <section className="space-y-3">
+                  <h2 className="text-lg font-bold tracking-tight">Your Albums</h2>
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
                     {albums.slice(0, 10).map((al) => (
                       <button
                         key={`${al.album}-${al.artist}`}
-                        onClick={() =>
-                          setNav({ kind: 'album', album: al.album, artist: al.artist })
-                        }
-                        className="group p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors text-left"
+                        onClick={() => setNav({ kind: 'album', album: al.album, artist: al.artist })}
+                        className="pw-glass-card pw-focus-ring rounded-3xl p-3 text-left space-y-2 cursor-pointer"
                       >
-                        <div className="aspect-square rounded-lg overflow-hidden mb-3">
-                          <ArtworkImg
-                            src={al.artworkPath}
-                            alt={al.album}
-                            className="w-full h-full object-cover"
-                            iconClassName="w-10 h-10 text-zinc-600"
-                          />
+                        <div className="aspect-square rounded-2xl overflow-hidden">
+                          <ArtworkImg src={al.artworkPath} alt={al.album} className="w-full h-full" />
                         </div>
-                        <div className="text-sm font-medium truncate">{al.album}</div>
-                        <div className="text-xs text-zinc-400 truncate">{al.artist}</div>
+                        <div className="text-xs font-semibold truncate">{al.album}</div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-muted)' }}>
+                          {al.artist}
+                        </div>
                       </button>
                     ))}
                   </div>
                 </section>
               )}
 
-              <section>
-                <h2 className="text-lg font-semibold mb-3">Recently Played</h2>
-                <TrackList
-                  tracks={recentTracks.slice(0, 10)}
-                  currentTrackId={playback.currentTrack?.id}
-                  loading={loading}
-                  emptyMessage="No playback history yet. Add a folder and play a track."
-                  onPlayTrack={handlePlayQueue}
-                  onToggleLike={handleToggleLike}
-                  onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                  onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-                />
-              </section>
-            </div>
-          )}
-
-          {nav.kind === 'explore' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <Flame className="w-5 h-5 text-emerald-400" />
-                  <h1 className="text-2xl font-bold">Explore Trending (Audius Public)</h1>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {TRENDING_GENRES.map((g) => (
-                    <button
-                      key={g}
-                      onClick={() => setTrendingGenre(g)}
-                      className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
-                        trendingGenre === g
-                          ? 'bg-emerald-500 text-zinc-950'
-                          : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                      }`}
-                    >
-                      {g}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {loading ? (
-                <div className="space-y-2 animate-pulse">
-                  {Array.from({ length: 6 }).map((_, i) => (
-                    <div key={i} className="h-14 rounded-lg bg-zinc-900/70" />
-                  ))}
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {trendingTracks.map((item) => (
-                    <div
-                      key={item.externalId}
-                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {item.artworkUrl ? (
-                          <img
-                            src={item.artworkUrl}
-                            alt={item.title}
-                            className="w-11 h-11 rounded object-cover shrink-0"
-                          />
-                        ) : (
-                          <div className="w-11 h-11 rounded bg-zinc-800 flex items-center justify-center shrink-0">
-                            <Music2 className="w-4 h-4 text-zinc-500" />
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium truncate">{item.title}</div>
-                          <div className="text-xs text-zinc-400 truncate">
-                            {item.artist} {item.genre ? `• ${item.genre}` : ''}
-                          </div>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => handlePlayRemote(item)}
-                        className="p-2 rounded-full bg-emerald-500 text-zinc-950 hover:bg-emerald-400 shrink-0"
-                        aria-label={`Play ${item.title}`}
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+              {/* Recently Played */}
+              {recentTracks.length > 0 && (
+                <section className="space-y-3">
+                  <h2 className="text-lg font-bold tracking-tight">Recently Played</h2>
+                  <TrackList
+                    tracks={recentTracks.slice(0, 10)}
+                    currentTrackId={playback.currentTrack?.id}
+                    playlists={playlists}
+                    onPlayTrack={handlePlayQueue}
+                    onToggleLike={handleToggleLike}
+                    onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                    onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
+                    onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
+                  />
+                </section>
               )}
-
-              <section className="pt-4 border-t border-zinc-800/70 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <Radio className="w-5 h-5 text-cyan-400" />
-                    <h2 className="text-lg font-bold">Regional Live Radio (Radio Browser)</h2>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {REGIONAL_LANGS.map((lang) => (
-                      <button
-                        key={lang}
-                        onClick={() => setRegionalLang(lang)}
-                        className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
-                          regionalLang === lang
-                            ? 'bg-cyan-500 text-zinc-950'
-                            : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                        }`}
-                      >
-                        {lang}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {regionalStations.map((st) => (
-                    <div
-                      key={st.externalId}
-                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium truncate">{st.title}</div>
-                        <div className="text-xs text-zinc-400 truncate">
-                          {st.artist} • {st.album ?? regionalLang} • LIVE
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => handlePlayRemote(st)}
-                        className="p-2 rounded-full bg-cyan-500 text-zinc-950 hover:bg-cyan-400 shrink-0"
-                        aria-label={`Play ${st.title}`}
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
             </div>
           )}
 
+          {/* SEARCH */}
           {nav.kind === 'search' && (
             <div className="space-y-6">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="relative flex-1 min-w-[240px] max-w-xl">
-                  <SearchIcon className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search local & online tracks, artists, playlists..."
-                    className="w-full pl-10 pr-4 py-2.5 rounded-full bg-zinc-900 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
-                  />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight">Unified Search</h1>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
+                    Queries Local FTS5, Audius, Internet Archive, Radio Browser, and configured Jamendo/SoundCloud in parallel
+                  </p>
                 </div>
-                <div className="flex rounded-lg bg-zinc-900 p-1 border border-zinc-800">
-                  {(['all', 'local', 'online', 'artists'] as const).map((f) => (
+                <div className="flex items-center gap-1.5">
+                  {(['all', 'songs', 'artists', 'albums', 'playlists'] as const).map((f) => (
                     <button
                       key={f}
                       onClick={() => setSearchFilter(f)}
-                      className={`px-3 py-1 rounded-md text-xs font-medium capitalize ${
-                        searchFilter === f ? 'bg-zinc-800 text-emerald-400' : 'text-zinc-400'
-                      }`}
+                      className="pw-focus-ring px-3 py-1.5 rounded-full text-xs font-semibold capitalize cursor-pointer"
+                      style={{
+                        background: searchFilter === f ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
+                        color: searchFilter === f ? '#ffffff' : 'var(--pw-text-secondary)',
+                      }}
                     >
                       {f}
                     </button>
@@ -742,432 +730,134 @@ export function App() {
                 </div>
               </div>
 
-              {!searchQuery && searchHistory.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-zinc-500">Recent:</span>
-                  {searchHistory.map((q) => (
-                    <button
-                      key={q}
-                      onClick={() => setSearchQuery(q)}
-                      className="px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-zinc-300 hover:border-emerald-500"
-                    >
-                      {q}
-                    </button>
-                  ))}
+              {!searchQuery.trim() && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4">
+                  <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--pw-text-muted)' }}>
+                    Quick Suggestions &amp; Recent Searches
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {[...new Set([...searchHistory, 'synthwave', 'ambient', 'kannada', 'telugu', 'hindi lofi', 'tamil'])].map((q) => (
+                      <button
+                        key={q}
+                        onClick={() => setSearchQuery(q)}
+                        className="pw-glass-pill pw-focus-ring px-3.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <SearchIcon className="w-3 h-3" />
+                        <span>{q}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
-              {unifiedResults && (
+              {searching && (
+                <div className="space-y-2 animate-pulse">
+                  <div className="h-10 rounded-2xl pw-glass-card" />
+                  <div className="h-10 rounded-2xl pw-glass-card" />
+                </div>
+              )}
+
+              {unifiedSearch && (
                 <div className="space-y-6">
                   <div className="flex flex-wrap gap-2">
-                    {unifiedResults.providerStatuses.map((ps) => (
+                    {unifiedSearch.providerStatuses.map((ps) => (
                       <span
                         key={ps.provider}
-                        className={`text-[11px] px-2 py-0.5 rounded-full border ${
-                          ps.available
-                            ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-300'
-                            : 'bg-amber-950/40 border-amber-800/60 text-amber-300'
-                        }`}
+                        className="pw-glass-pill px-3 py-1 rounded-full text-[11px] font-medium"
+                        style={{ color: ps.available ? 'var(--pw-accent)' : '#e11d48' }}
                       >
                         {ps.provider}: {ps.message}
                       </span>
                     ))}
                   </div>
 
-                  {(searchFilter === 'all' || searchFilter === 'local') &&
-                    unifiedResults.localTracks.length > 0 && (
-                      <section>
-                        <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400 mb-2">
-                          Local Library
-                        </h2>
-                        <TrackList
-                          tracks={unifiedResults.localTracks}
-                          currentTrackId={playback.currentTrack?.id}
-                          onPlayTrack={handlePlayQueue}
-                          onToggleLike={handleToggleLike}
-                          onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                          onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-                        />
-                      </section>
-                    )}
+                  {(searchFilter === 'all' || searchFilter === 'songs') && (
+                    <>
+                      {unifiedSearch.localTracks.length > 0 && (
+                        <section className="space-y-2">
+                          <h2 className="text-base font-bold">Local Library ({unifiedSearch.localTracks.length})</h2>
+                          <TrackList
+                            tracks={unifiedSearch.localTracks}
+                            currentTrackId={playback.currentTrack?.id}
+                            playlists={playlists}
+                            onPlayTrack={handlePlayQueue}
+                            onToggleLike={handleToggleLike}
+                            onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                          />
+                        </section>
+                      )}
 
-                  {(searchFilter === 'all' || searchFilter === 'artists') &&
-                    unifiedResults.remoteArtists.length > 0 && (
-                      <section>
-                        <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400 mb-2">
-                          Online Artists (Audius)
-                        </h2>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                          {unifiedResults.remoteArtists.map((a) => (
-                            <button
-                              key={a.externalId}
-                              onClick={() =>
-                                setNav({
-                                  kind: 'remote_artist',
-                                  userId: a.externalId,
-                                  name: a.name,
-                                })
-                              }
-                              className="p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800 text-left"
-                            >
-                              <div className="text-sm font-semibold truncate">{a.name}</div>
-                              <div className="text-xs text-zinc-400 mt-0.5">
-                                {a.trackCount} tracks
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-
-                  {(searchFilter === 'all' || searchFilter === 'online') &&
-                    unifiedResults.remoteTracks.length > 0 && (
                       <section className="space-y-2">
-                        <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
-                          Online Catalog (Audius &amp; Internet Archive)
+                        <h2 className="text-base font-bold">
+                          Authorized Online &amp; Live Radio ({unifiedSearch.remoteTracks.length})
                         </h2>
-                        {unifiedResults.remoteTracks.map((item) => (
-                          <div
-                            key={`${item.sourceKind}-${item.externalId}`}
-                            className="flex items-center justify-between p-3 rounded-lg bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              {item.artworkUrl ? (
-                                <img
-                                  src={item.artworkUrl}
-                                  alt={item.title}
-                                  className="w-10 h-10 rounded object-cover shrink-0"
-                                />
-                              ) : (
-                                <div className="w-10 h-10 rounded bg-zinc-800 flex items-center justify-center">
-                                  <Globe className="w-4 h-4 text-zinc-500" />
-                                </div>
-                              )}
-                              <div className="min-w-0">
-                                <div className="text-sm font-medium truncate">{item.title}</div>
-                                <div className="text-xs text-zinc-400 truncate">
-                                  {item.artist} •{' '}
-                                  <span className="uppercase text-[10px] text-emerald-400">
-                                    {item.sourceKind}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-3">
-                              <span className="text-xs text-zinc-400 tabular-nums">
-                                {formatDuration(item.durationMs)}
-                              </span>
-                              <button
-                                onClick={() => handlePlayRemote(item)}
-                                className="p-2 rounded-full bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
-                                aria-label={`Play ${item.title}`}
+                        {unifiedSearch.remoteTracks.length === 0 ? (
+                          <div className="pw-glass-card rounded-2xl p-6 text-xs" style={{ color: 'var(--pw-text-muted)' }}>
+                            No authorized remote tracks matched this query.
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {unifiedSearch.remoteTracks.map((rt, idx) => (
+                              <div
+                                key={`${rt.sourceKind}-${rt.externalId}-${idx}`}
+                                className="pw-glass-card rounded-2xl p-3 flex items-center justify-between gap-3"
                               >
-                                <Play className="w-3.5 h-3.5 fill-current" />
-                              </button>
-                            </div>
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div className="w-11 h-11 rounded-xl overflow-hidden shrink-0">
+                                    <ArtworkImg src={rt.artworkUrl} alt={rt.title} className="w-full h-full" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold truncate">{rt.title}</div>
+                                    <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-secondary)' }}>
+                                      {rt.artist}
+                                    </div>
+                                    <div className="flex items-center gap-1.5 mt-1">
+                                      <span className="pw-glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase">
+                                        {rt.sourceKind}
+                                      </span>
+                                      <span className="pw-glass-pill px-2 py-0.5 rounded-full text-[10px]" style={{ color: 'var(--pw-accent)' }}>
+                                        {rt.sourceKind === 'radio_browser'
+                                          ? 'Live Radio'
+                                          : rt.isExactRecording
+                                            ? 'Exact Recording'
+                                            : 'Indie / Remix'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+                                <button
+                                  onClick={() => void handlePlayRemote(unifiedSearch.remoteTracks, idx)}
+                                  aria-label={`Play ${rt.title}`}
+                                  className="pw-btn-primary pw-focus-ring w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                                </button>
+                              </div>
+                            ))}
                           </div>
-                        ))}
+                        )}
                       </section>
-                    )}
-                </div>
-              )}
-            </div>
-          )}
+                    </>
+                  )}
 
-          {nav.kind === 'remote_artist' && (
-            <div className="space-y-6">
-              <div>
-                <div className="text-xs uppercase tracking-wider text-emerald-400">
-                  Audius Artist
-                </div>
-                <h1 className="text-2xl font-bold mt-1">{remoteArtist?.name ?? nav.name}</h1>
-                {remoteArtist?.bio && (
-                  <p className="text-xs text-zinc-400 mt-1 max-w-2xl">{remoteArtist.bio}</p>
-                )}
-              </div>
-              <div className="space-y-2">
-                {remoteArtistTracks.map((item) => (
-                  <div
-                    key={item.externalId}
-                    className="flex items-center justify-between p-3 rounded-lg bg-zinc-900/60 hover:bg-zinc-800"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium truncate">{item.title}</div>
-                      <div className="text-xs text-zinc-400">{formatDuration(item.durationMs)}</div>
-                    </div>
-                    <button
-                      onClick={() => handlePlayRemote(item)}
-                      className="p-2 rounded-full bg-emerald-500 text-zinc-950"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {nav.kind === 'library' && (
-            <div className="space-y-6">
-              <div className="flex items-center justify-between">
-                <h1 className="text-2xl font-bold">Your Library</h1>
-                <div className="flex gap-2">
-                  {(['tracks', 'albums', 'artists'] as const).map((tab) => (
-                    <button
-                      key={tab}
-                      onClick={() => setLibraryTab(tab)}
-                      className={`px-3 py-1.5 rounded-full text-xs font-medium capitalize transition-colors ${
-                        libraryTab === tab
-                          ? 'bg-emerald-500 text-zinc-950'
-                          : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                      }`}
-                    >
-                      {tab}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {libraryTab === 'tracks' && (
-                <TrackList
-                  tracks={tracks}
-                  currentTrackId={playback.currentTrack?.id}
-                  loading={loading}
-                  emptyMessage="Your library is empty. Add a music folder in Settings or Home."
-                  onPlayTrack={handlePlayQueue}
-                  onToggleLike={handleToggleLike}
-                  onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                  onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-                />
-              )}
-
-              {libraryTab === 'albums' && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-                  {albums.map((al) => (
-                    <button
-                      key={`${al.album}-${al.artist}`}
-                      onClick={() =>
-                        setNav({ kind: 'album', album: al.album, artist: al.artist })
-                      }
-                      className="p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors text-left"
-                    >
-                      <div className="aspect-square rounded-lg overflow-hidden mb-2">
-                        <ArtworkImg
-                          src={al.artworkPath}
-                          alt={al.album}
-                          className="w-full h-full object-cover"
-                          iconClassName="w-10 h-10 text-zinc-600"
-                        />
-                      </div>
-                      <div className="text-sm font-medium truncate">{al.album}</div>
-                      <div className="text-xs text-zinc-400 truncate">{al.artist}</div>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {libraryTab === 'artists' && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-                  {artists.map((ar) => (
-                    <button
-                      key={ar.artist}
-                      onClick={() => setNav({ kind: 'artist', artist: ar.artist })}
-                      className="p-4 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors text-left"
-                    >
-                      <div className="text-sm font-semibold truncate">{ar.artist}</div>
-                      <div className="text-xs text-zinc-400 mt-1">
-                        {ar.albumCount} albums • {ar.trackCount} tracks
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <section className="pt-4 border-t border-zinc-800/70 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <Radio className="w-5 h-5 text-cyan-400" />
-                    <h2 className="text-lg font-bold">Regional Live Radio (Radio Browser)</h2>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {REGIONAL_LANGS.map((lang) => (
-                      <button
-                        key={lang}
-                        onClick={() => setRegionalLang(lang)}
-                        className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
-                          regionalLang === lang
-                            ? 'bg-cyan-500 text-zinc-950'
-                            : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-                        }`}
-                      >
-                        {lang}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {regionalStations.map((st) => (
-                    <div
-                      key={st.externalId}
-                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-800/80 transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium truncate">{st.title}</div>
-                        <div className="text-xs text-zinc-400 truncate">
-                          {st.artist} • {st.album ?? regionalLang} • LIVE
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => handlePlayRemote(st)}
-                        className="p-2 rounded-full bg-cyan-500 text-zinc-950 hover:bg-cyan-400 shrink-0"
-                        aria-label={`Play ${st.title}`}
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            </div>
-          )}
-
-          {nav.kind === 'recent' && (
-            <div className="space-y-4">
-              <h1 className="text-2xl font-bold">Recently Played</h1>
-              <TrackList
-                tracks={recentTracks}
-                currentTrackId={playback.currentTrack?.id}
-                onPlayTrack={handlePlayQueue}
-                onToggleLike={handleToggleLike}
-                onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-              />
-            </div>
-          )}
-
-          {nav.kind === 'liked' && (
-            <div className="space-y-4">
-              <h1 className="text-2xl font-bold">Liked Songs</h1>
-              <TrackList
-                tracks={likedTracks}
-                currentTrackId={playback.currentTrack?.id}
-                emptyMessage="No liked songs yet. Click the heart icon on any track."
-                onPlayTrack={handlePlayQueue}
-                onToggleLike={handleToggleLike}
-                onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-              />
-            </div>
-          )}
-
-          {nav.kind === 'playlist' && (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h1 className="text-2xl font-bold">{nav.name}</h1>
-                <button
-                  onClick={async () => {
-                    if (!isTauriRuntime()) return;
-                    await musicApi.deletePlaylist(nav.id);
-                    await refreshLibrary();
-                    setNav({ kind: 'library' });
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-red-950 text-xs text-zinc-300 hover:text-red-200 border border-zinc-800"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Delete Playlist
-                </button>
-              </div>
-              <TrackList
-                tracks={playlistTracks}
-                currentTrackId={playback.currentTrack?.id}
-                emptyMessage="This playlist is empty."
-                onPlayTrack={handlePlayQueue}
-                onToggleLike={handleToggleLike}
-                onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-              />
-            </div>
-          )}
-
-          {nav.kind === 'album' && (
-            <div className="space-y-4">
-              <div>
-                <div className="text-xs uppercase tracking-wider text-zinc-400">Album</div>
-                <h1 className="text-2xl font-bold mt-1">{nav.album}</h1>
-                <p className="text-sm text-zinc-400">{nav.artist}</p>
-              </div>
-              <TrackList
-                tracks={albumTracks}
-                currentTrackId={playback.currentTrack?.id}
-                onPlayTrack={handlePlayQueue}
-                onToggleLike={handleToggleLike}
-                onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
-              />
-            </div>
-          )}
-
-          {nav.kind === 'artist' && (
-            <div className="space-y-4">
-              <div>
-                <div className="text-xs uppercase tracking-wider text-zinc-400">Artist</div>
-                <h1 className="text-2xl font-bold mt-1">{nav.artist}</h1>
-              </div>
-              <TrackList
-                tracks={artistTracks}
-                currentTrackId={playback.currentTrack?.id}
-                onPlayTrack={handlePlayQueue}
-                onToggleLike={handleToggleLike}
-                onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-              />
-            </div>
-          )}
-
-          {nav.kind === 'stats' && (
-            <div className="space-y-6">
-              <div className="flex items-center gap-2">
-                <BarChart3 className="w-5 h-5 text-emerald-400" />
-                <h1 className="text-2xl font-bold">Listening Statistics</h1>
-              </div>
-              {!listeningStats ? (
-                <p className="text-sm text-zinc-400">
-                  Play tracks in your local library to build real listening analytics.
-                </p>
-              ) : (
-                <div className="space-y-6">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
-                      <div className="text-xs text-zinc-400">Total Plays</div>
-                      <div className="text-2xl font-bold mt-1">{listeningStats.totalPlays}</div>
-                    </div>
-                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
-                      <div className="text-xs text-zinc-400">Listening Time</div>
-                      <div className="text-2xl font-bold mt-1">
-                        {Math.round(listeningStats.totalListeningMs / 60000)} min
-                      </div>
-                    </div>
-                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
-                      <div className="text-xs text-zinc-400">Liked Tracks</div>
-                      <div className="text-2xl font-bold mt-1">{listeningStats.likedCount}</div>
-                    </div>
-                    <div className="p-4 rounded-xl bg-zinc-900/70 border border-zinc-800">
-                      <div className="text-xs text-zinc-400">Library Size</div>
-                      <div className="text-2xl font-bold mt-1">{listeningStats.libraryTracks}</div>
-                    </div>
-                  </div>
-                  {listeningStats.topArtists.length > 0 && (
-                    <section>
-                      <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400 mb-2">
-                        Top Artists
-                      </h2>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        {listeningStats.topArtists.map(([artist, plays]) => (
-                          <div
-                            key={artist}
-                            className="p-3 rounded-lg bg-zinc-900/60 border border-zinc-800 flex justify-between"
+                  {(searchFilter === 'all' || searchFilter === 'artists') && unifiedSearch.remoteArtists.length > 0 && (
+                    <section className="space-y-2">
+                      <h2 className="text-base font-bold">Artists on Audius</h2>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        {unifiedSearch.remoteArtists.map((ra) => (
+                          <button
+                            key={ra.externalId}
+                            onClick={() => setNav({ kind: 'remote_artist', userId: ra.externalId, name: ra.name })}
+                            className="pw-glass-card pw-focus-ring rounded-2xl p-3 text-center space-y-2 cursor-pointer"
                           >
-                            <span className="text-sm font-medium truncate">{artist}</span>
-                            <span className="text-xs text-emerald-400">{plays} plays</span>
-                          </div>
+                            <div className="w-16 h-16 mx-auto rounded-full overflow-hidden">
+                              <ArtworkImg src={ra.avatarUrl} alt={ra.name} className="w-full h-full" />
+                            </div>
+                            <div className="text-xs font-semibold truncate">{ra.name}</div>
+                            <div className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                              {ra.trackCount} tracks
+                            </div>
+                          </button>
                         ))}
                       </div>
                     </section>
@@ -1177,100 +867,758 @@ export function App() {
             </div>
           )}
 
-          {nav.kind === 'settings' && (
-            <div className="max-w-2xl space-y-6">
-              <h1 className="text-2xl font-bold">Settings</h1>
+          {/* EXPLORE */}
+          {nav.kind === 'explore' && (
+            <div className="space-y-7">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight">Explore &amp; Regional Radio</h1>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
+                    Independent full-track discovery via Audius and live regional stations via Radio Browser
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {['All', 'Electronic', 'Ambient', 'Lo-Fi', 'Classical', 'Hip-Hop/Rap'].map((g) => (
+                    <button
+                      key={g}
+                      onClick={() => setExploreGenre(g)}
+                      className="pw-focus-ring px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer"
+                      style={{
+                        background: exploreGenre === g ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
+                        color: exploreGenre === g ? '#ffffff' : 'var(--pw-text-secondary)',
+                      }}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-              <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h2 className="text-sm font-semibold">Music Library Folders</h2>
-                    <p className="text-xs text-zinc-400">
-                      Local folders indexed recursively into SQLite FTS5
-                    </p>
+              <section className="space-y-3">
+                <h2 className="text-base font-bold">Trending Independent Tracks</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {audiusTrending.map((rt, idx) => (
+                    <div key={rt.externalId} className="pw-glass-card rounded-2xl p-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-11 h-11 rounded-xl overflow-hidden shrink-0">
+                          <ArtworkImg src={rt.artworkUrl} alt={rt.title} className="w-full h-full" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold truncate">{rt.title}</div>
+                          <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-secondary)' }}>
+                            {rt.artist}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => void handlePlayRemote(audiusTrending, idx)}
+                        aria-label={`Play ${rt.title}`}
+                        className="pw-btn-primary pw-focus-ring w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Radio className="w-4 h-4" style={{ color: 'var(--pw-accent)' }} />
+                    <h2 className="text-base font-bold">Regional Live Radio</h2>
                   </div>
-                  <button
-                    onClick={handleAddFolder}
-                    disabled={scanning}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-500 text-zinc-950 text-xs font-semibold hover:bg-emerald-400"
+                  <div className="flex gap-1.5">
+                    {['kannada', 'telugu', 'hindi', 'tamil', 'english'].map((lang) => (
+                      <button
+                        key={lang}
+                        onClick={() => setRadioLang(lang)}
+                        className="pw-focus-ring px-3 py-1 rounded-full text-xs font-semibold capitalize cursor-pointer"
+                        style={{
+                          background: radioLang === lang ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
+                          color: radioLang === lang ? '#ffffff' : 'var(--pw-text-secondary)',
+                        }}
+                      >
+                        {lang}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {radioStations.map((st, idx) => (
+                    <div key={`${st.externalId}-${idx}`} className="pw-glass-card rounded-2xl p-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate">{st.title}</div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-muted)' }}>
+                          {st.artist} · Live Broadcast
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => void handlePlayRemote(radioStations, idx)}
+                        aria-label={`Play station ${st.title}`}
+                        className="pw-btn-primary pw-focus-ring w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* LIBRARY */}
+          {nav.kind === 'library' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight">Your Library ({tracks.length})</h1>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
+                    {albums.length} albums · {artists.length} artists
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Sort library"
+                    value={librarySort}
+                    onChange={(e) => setLibrarySort(e.target.value as typeof librarySort)}
+                    className="pw-glass-pill rounded-full px-3 py-1.5 text-xs font-medium outline-none cursor-pointer"
                   >
-                    {scanning ? 'Scanning...' : 'Scan Folder'}
+                    <option value="title">Sort: Title</option>
+                    <option value="artist">Sort: Artist</option>
+                    <option value="recent">Sort: Recently Added</option>
+                    <option value="plays">Sort: Most Played</option>
+                  </select>
+                  <button
+                    onClick={() => setLibraryView((v) => (v === 'list' ? 'grid' : 'list'))}
+                    aria-label="Toggle library view"
+                    className="pw-glass-pill pw-focus-ring p-2 rounded-full cursor-pointer"
+                  >
+                    {libraryView === 'list' ? <LayoutGrid className="w-4 h-4" /> : <List className="w-4 h-4" />}
+                  </button>
+                  <button
+                    onClick={() =>
+                      void musicApi.pruneMissingFiles().then((n) => {
+                        setStatusMessage(`Pruned ${n} missing local tracks`);
+                        return refreshLibrary();
+                      })
+                    }
+                    className="pw-glass-pill pw-focus-ring px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+                  >
+                    Prune Missing
+                  </button>
+                  <button onClick={handleAddFolder} className="pw-btn-primary pw-focus-ring px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer">
+                    + Add Folder
                   </button>
                 </div>
-                {lastScan && (
-                  <div className="text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-900/60 rounded-lg p-2.5">
-                    Scanned {lastScan.scannedFiles} files: +{lastScan.added} added,{' '}
-                    {lastScan.updated} updated, {lastScan.skippedDuplicates} duplicates skipped.
-                  </div>
-                )}
-                <ul className="space-y-1 text-xs text-zinc-300">
-                  {watchedFolders.length === 0 ? (
-                    <li className="text-zinc-500">No folders added yet.</li>
-                  ) : (
-                    watchedFolders.map((f) => (
-                      <li key={f} className="px-2.5 py-1.5 rounded bg-zinc-950/60 font-mono">
-                        {f}
-                      </li>
-                    ))
-                  )}
-                </ul>
-              </section>
+              </div>
 
-              <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 space-y-3">
-                <h2 className="text-sm font-semibold">Audio Output Device (WASAPI)</h2>
-                <select
-                  value={playback.activeDevice ?? ''}
-                  onChange={(e) =>
-                    isTauriRuntime() &&
-                    musicApi
-                      .setAudioDevice(e.target.value || null)
-                      .catch((err) => setErrorMsg(String(err)))
-                  }
-                  className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100"
-                >
-                  <option value="">System Default</option>
-                  {audioDevices.map((d) => (
-                    <option key={d.name} value={d.name}>
-                      {d.name} {d.isDefault ? '(Default)' : ''}
-                    </option>
+              {libraryView === 'grid' ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+                  {albums.map((al) => (
+                    <button
+                      key={`${al.album}-${al.artist}`}
+                      onClick={() => setNav({ kind: 'album', album: al.album, artist: al.artist })}
+                      className="pw-glass-card pw-focus-ring rounded-3xl p-3 text-left space-y-2 cursor-pointer"
+                    >
+                      <div className="aspect-square rounded-2xl overflow-hidden">
+                        <ArtworkImg src={al.artworkPath} alt={al.album} className="w-full h-full" />
+                      </div>
+                      <div className="text-xs font-semibold truncate">{al.album}</div>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-muted)' }}>
+                        {al.artist} · {al.trackCount} tracks
+                      </div>
+                    </button>
                   ))}
-                </select>
-              </section>
+                </div>
+              ) : (
+                <TrackList
+                  tracks={sortedLibraryTracks}
+                  currentTrackId={playback.currentTrack?.id}
+                  loading={loadingLibrary}
+                  playlists={playlists}
+                  onPlayTrack={handlePlayQueue}
+                  onToggleLike={handleToggleLike}
+                  onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                  onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
+                  onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
+                />
+              )}
+            </div>
+          )}
 
-              <section className="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800 space-y-3 text-sm">
-                <h2 className="font-semibold">Windows &amp; Appearance</h2>
-                <label className="flex items-center justify-between text-xs text-zinc-300">
-                  <span>Close to system tray (keep background playback)</span>
-                  <input
-                    type="checkbox"
-                    checked={prefs.closeToTray}
-                    onChange={(e) => updatePrefs({ ...prefs, closeToTray: e.target.checked })}
-                    className="accent-emerald-500"
-                  />
-                </label>
-                <label className="flex items-center justify-between text-xs text-zinc-300">
-                  <span>Destroy WebView on tray hide (reduces background RAM to ~30 MB)</span>
-                  <input
-                    type="checkbox"
-                    checked={prefs.destroyWebviewOnTray}
-                    onChange={(e) =>
-                      updatePrefs({ ...prefs, destroyWebviewOnTray: e.target.checked })
+          {/* RECENT & LIKED */}
+          {nav.kind === 'recent' && (
+            <div className="space-y-5">
+              <h1 className="text-2xl font-bold tracking-tight">Recently Played &amp; Added</h1>
+              <TrackList
+                tracks={recentTracks.length ? recentTracks : recentlyAdded}
+                currentTrackId={playback.currentTrack?.id}
+                playlists={playlists}
+                onPlayTrack={handlePlayQueue}
+                onToggleLike={handleToggleLike}
+                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+              />
+            </div>
+          )}
+
+          {nav.kind === 'liked' && (
+            <div className="space-y-5">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl flex items-center justify-center bg-rose-500/15 text-rose-500">
+                  <Heart className="w-6 h-6 fill-current" />
+                </div>
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight">Liked Songs</h1>
+                  <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
+                    {likedTracks.length} favourites
+                  </p>
+                </div>
+              </div>
+              <TrackList
+                tracks={likedTracks}
+                currentTrackId={playback.currentTrack?.id}
+                playlists={playlists}
+                onPlayTrack={handlePlayQueue}
+                onToggleLike={handleToggleLike}
+                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+              />
+            </div>
+          )}
+
+          {/* STATS */}
+          {nav.kind === 'stats' && (
+            <div className="space-y-6">
+              <h1 className="text-2xl font-bold tracking-tight">Listening Statistics</h1>
+              {stats ? (
+                <>
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    {[
+                      ['Total Plays', String(stats.totalPlays)],
+                      ['Listening Time', `${Math.round(stats.totalListeningMs / 60000)} min`],
+                      ['Liked Tracks', String(stats.likedCount)],
+                      ['Library Size', String(stats.libraryTracks)],
+                    ].map(([label, val]) => (
+                      <div key={label} className="pw-glass-card rounded-3xl p-4">
+                        <div className="text-xs" style={{ color: 'var(--pw-text-muted)' }}>{label}</div>
+                        <div className="text-2xl font-bold mt-1">{val}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="pw-glass-card rounded-3xl p-4 space-y-2">
+                      <h2 className="text-sm font-bold">Top Artists</h2>
+                      {stats.topArtists.map(([name, cnt]) => (
+                        <div key={name} className="flex justify-between text-xs py-1">
+                          <span>{name}</span>
+                          <span style={{ color: 'var(--pw-text-muted)' }}>{cnt} plays</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="pw-glass-card rounded-3xl p-4 space-y-2">
+                      <h2 className="text-sm font-bold">Top Genres</h2>
+                      {stats.topGenres.map(([name, cnt]) => (
+                        <div key={name} className="flex justify-between text-xs py-1">
+                          <span>{name}</span>
+                          <span style={{ color: 'var(--pw-text-muted)' }}>{cnt} plays</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-sm" style={{ color: 'var(--pw-text-muted)' }}>No listening statistics yet.</p>
+              )}
+            </div>
+          )}
+
+          {/* PLAYLIST */}
+          {nav.kind === 'playlist' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold tracking-tight">{nav.name}</h1>
+                  <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
+                    {playlistTracks.length} tracks
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() =>
+                      void musicApi.exportPlaylistM3u8(nav.id).then((m3u) => {
+                        void navigator.clipboard?.writeText(m3u);
+                        setStatusMessage('Copied M3U8 playlist to clipboard');
+                      })
                     }
-                    className="accent-emerald-500"
-                  />
-                </label>
-                <label className="flex items-center justify-between text-xs text-zinc-300">
-                  <span>Start PulseWave automatically with Windows</span>
-                  <input
-                    type="checkbox"
-                    checked={prefs.autostartWindows}
-                    onChange={(e) =>
-                      updatePrefs({ ...prefs, autostartWindows: e.target.checked })
+                    className="pw-glass-pill pw-focus-ring px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy M3U8</span>
+                  </button>
+                  <button
+                    onClick={() =>
+                      void musicApi.deletePlaylist(nav.id).then(() => {
+                        setNav({ kind: 'library' });
+                        return refreshLibrary();
+                      })
                     }
-                    className="accent-emerald-500"
+                    className="pw-glass-pill pw-focus-ring px-3 py-1.5 rounded-full text-xs font-medium text-rose-600 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Playlist</span>
+                  </button>
+                </div>
+              </div>
+              <TrackList
+                tracks={playlistTracks}
+                currentTrackId={playback.currentTrack?.id}
+                playlists={playlists}
+                onPlayTrack={handlePlayQueue}
+                onToggleLike={handleToggleLike}
+                onRemoveFromPlaylist={(tid) =>
+                  void musicApi.removeTrackFromPlaylist(nav.id, tid).then(async () => {
+                    const updated = await musicApi.listPlaylistTracks(nav.id);
+                    setPlaylistTracks(updated);
+                    await refreshLibrary();
+                  })
+                }
+              />
+            </div>
+          )}
+
+          {/* ALBUM / ARTIST / REMOTE ARTIST */}
+          {nav.kind === 'album' && (
+            <div className="space-y-5">
+              <div className="pw-glass-card rounded-3xl p-5 flex items-center gap-5">
+                <div className="w-28 h-28 rounded-2xl overflow-hidden shrink-0">
+                  <ArtworkImg
+                    src={tracks.find((t) => t.album === nav.album)?.artworkPath ?? null}
+                    alt={nav.album}
+                    className="w-full h-full"
                   />
-                </label>
-              </section>
+                </div>
+                <div>
+                  <span className="pw-glass-pill px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase">Album</span>
+                  <h1 className="text-2xl font-bold mt-1">{nav.album}</h1>
+                  <button
+                    onClick={() => setNav({ kind: 'artist', artist: nav.artist })}
+                    className="text-sm hover:underline cursor-pointer"
+                    style={{ color: 'var(--pw-text-secondary)' }}
+                  >
+                    {nav.artist}
+                  </button>
+                </div>
+              </div>
+              <TrackList
+                tracks={tracks.filter((t) => t.album === nav.album && t.artist === nav.artist)}
+                currentTrackId={playback.currentTrack?.id}
+                playlists={playlists}
+                onPlayTrack={handlePlayQueue}
+                onToggleLike={handleToggleLike}
+                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+              />
+            </div>
+          )}
+
+          {nav.kind === 'artist' && (
+            <div className="space-y-5">
+              <div className="pw-glass-card rounded-3xl p-5 flex items-center gap-5">
+                <div className="w-24 h-24 rounded-full overflow-hidden shrink-0">
+                  <ArtworkImg
+                    src={tracks.find((t) => t.artist === nav.artist)?.artworkPath ?? null}
+                    alt={nav.artist}
+                    className="w-full h-full"
+                  />
+                </div>
+                <div>
+                  <span className="pw-glass-pill px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase">Artist</span>
+                  <h1 className="text-2xl font-bold mt-1">{nav.artist}</h1>
+                  <p className="text-xs mt-1" style={{ color: 'var(--pw-text-secondary)' }}>
+                    {tracks.filter((t) => t.artist === nav.artist).length} tracks in library
+                  </p>
+                </div>
+              </div>
+              <TrackList
+                tracks={tracks.filter((t) => t.artist === nav.artist)}
+                currentTrackId={playback.currentTrack?.id}
+                playlists={playlists}
+                onPlayTrack={handlePlayQueue}
+                onToggleLike={handleToggleLike}
+                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+              />
+            </div>
+          )}
+
+          {nav.kind === 'remote_artist' && (
+            <div className="space-y-5">
+              <div className="pw-glass-card rounded-3xl p-5 flex items-center gap-5">
+                <div className="w-24 h-24 rounded-full overflow-hidden shrink-0">
+                  <ArtworkImg src={remoteArtist?.avatarUrl ?? null} alt={nav.name} className="w-full h-full" />
+                </div>
+                <div className="min-w-0">
+                  <span className="pw-glass-pill px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase">Audius Artist</span>
+                  <h1 className="text-2xl font-bold mt-1">{remoteArtist?.name ?? nav.name}</h1>
+                  {remoteArtist?.bio && (
+                    <p className="text-xs mt-1 line-clamp-2" style={{ color: 'var(--pw-text-secondary)' }}>
+                      {remoteArtist.bio}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {remoteArtistTracks.map((rt, idx) => (
+                  <div key={rt.externalId} className="pw-glass-card rounded-2xl p-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{rt.title}</div>
+                      <div className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                        {formatDuration(rt.durationMs)}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => void handlePlayRemote(remoteArtistTracks, idx)}
+                      aria-label={`Play ${rt.title}`}
+                      className="pw-btn-primary pw-focus-ring w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* SETTINGS */}
+          {nav.kind === 'settings' && (
+            <div className="space-y-6">
+              <div>
+                <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
+                  Appearance, Dynamic Glass, Audio DSP, Authorized Services, Cloud Recommendations &amp; Privacy
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['appearance', 'Appearance & Glass', Sparkles],
+                    ['audio', 'Audio & DSP', Sliders],
+                    ['services', 'Connected Services', Globe],
+                    ['recommendations', 'Cloud Recs & Privacy', Shield],
+                    ['storage', 'Storage', HardDrive],
+                    ['performance', 'Performance & Tray', Zap],
+                    ['about', 'About', Info],
+                  ] as const
+                ).map(([id, label, Icon]) => (
+                  <button
+                    key={id}
+                    onClick={() => setSettingsTab(id)}
+                    className="pw-focus-ring px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      background: settingsTab === id ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
+                      color: settingsTab === id ? '#ffffff' : 'var(--pw-text-secondary)',
+                    }}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {settingsTab === 'appearance' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4 max-w-2xl text-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">Theme</span>
+                    <select
+                      aria-label="Theme selector"
+                      value={prefs.theme}
+                      onChange={(e) => void savePrefs({ ...prefs, theme: e.target.value as AppPreferences['theme'] })}
+                      className="pw-glass-pill rounded-xl px-3 py-1.5 text-xs outline-none"
+                    >
+                      <option value="soft-light-glass">Soft Light Dynamic Glass (Default)</option>
+                      <option value="light">Clean Light</option>
+                      <option value="dark">Dark Glass</option>
+                      <option value="amoled">AMOLED Glass</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Glass Rendering Profile</span>
+                    <select
+                      aria-label="Glass rendering profile"
+                      value={prefs.glassProfile ?? 'balanced'}
+                      onChange={(e) =>
+                        void savePrefs({
+                          ...prefs,
+                          glassProfile: e.target.value as AppPreferences['glassProfile'],
+                        })
+                      }
+                      className="pw-glass-pill rounded-xl px-3 py-1.5 text-xs outline-none"
+                    >
+                      <option value="full">Full Glass (Maximum Blur &amp; Depth)</option>
+                      <option value="balanced">Balanced Glass (Dock Blur Only)</option>
+                      <option value="eco">Eco Glass (Minimal GPU Compositing)</option>
+                    </select>
+                  </div>
+                  <label className="flex items-center justify-between">
+                    <span>Dynamic Album-Art Accent Colors</span>
+                    <input
+                      type="checkbox"
+                      checked={prefs.dynamicColors}
+                      onChange={(e) => void savePrefs({ ...prefs, dynamicColors: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Glass Blur Intensity ({Math.round(prefs.glassIntensity * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={prefs.glassIntensity}
+                      onChange={(e) => void savePrefs({ ...prefs, glassIntensity: Number(e.target.value) })}
+                      className="pw-slider w-40"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Surface Transparency ({Math.round(prefs.transparency * 100)}%)</span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={0.96}
+                      step={0.02}
+                      value={prefs.transparency}
+                      onChange={(e) => void savePrefs({ ...prefs, transparency: Number(e.target.value) })}
+                      className="pw-slider w-40"
+                    />
+                  </label>
+                  <div className="flex items-center justify-between">
+                    <span>Animation Intensity</span>
+                    <select
+                      value={prefs.animationIntensity}
+                      onChange={(e) =>
+                        void savePrefs({
+                          ...prefs,
+                          animationIntensity: e.target.value as AppPreferences['animationIntensity'],
+                        })
+                      }
+                      className="pw-glass-pill rounded-xl px-3 py-1.5 text-xs outline-none"
+                    >
+                      <option value="full">Full</option>
+                      <option value="normal">Normal</option>
+                      <option value="reduced">Reduced</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {settingsTab === 'audio' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4 max-w-2xl text-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">Audio Output Device</span>
+                    <select
+                      aria-label="Audio output device"
+                      value={playback.activeDevice ?? ''}
+                      onChange={(e) => void musicApi.setAudioDevice(e.target.value || null)}
+                      className="pw-glass-pill rounded-xl px-3 py-1.5 text-xs outline-none max-w-xs"
+                    >
+                      <option value="">System Default (WASAPI)</option>
+                      {devices.map((d) => (
+                        <option key={d.name} value={d.name}>
+                          {d.name} {d.isDefault ? '(Default)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
+                    Native Rust DSP Engine (Symphonia + CPAL + Rubato + 10-band EQ + ReplayGain) is active for Local, Audius, Jamendo, Internet Archive, Radio Browser, Navidrome, and Jellyfin sources.
+                  </p>
+                </div>
+              )}
+
+              {settingsTab === 'services' && (
+                <div className="space-y-4 max-w-4xl">
+                  <div className="pw-glass-card rounded-3xl p-5 space-y-3 text-xs">
+                    <h2 className="text-sm font-bold">Optional Authorized API Keys (Stored Locally)</h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="font-medium">Jamendo Client ID (Non-Commercial CC API)</span>
+                        <input
+                          type="text"
+                          value={prefs.jamendoClientId ?? ''}
+                          placeholder="Optional Jamendo client_id"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, jamendoClientId: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">SoundCloud Artist Pro Client ID</span>
+                        <input
+                          type="text"
+                          value={prefs.soundcloudClientId ?? ''}
+                          placeholder="Optional authorized SoundCloud client_id"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, soundcloudClientId: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {capabilities.map((cap) => (
+                      <div key={cap.provider} className="pw-glass-card rounded-2xl p-4 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-sm">{cap.displayName}</span>
+                          <span
+                            className="pw-glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1"
+                            style={{ color: cap.enabled ? '#059669' : 'var(--pw-text-muted)' }}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            {cap.enabled ? 'Enabled' : 'Config Required'}
+                          </span>
+                        </div>
+                        <div style={{ color: 'var(--pw-text-secondary)' }}>{cap.audioQuality}</div>
+                        <div className="text-[11px]" style={{ color: 'var(--pw-text-muted)' }}>
+                          {cap.restrictions}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {settingsTab === 'recommendations' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4 max-w-2xl text-sm">
+                  <label className="flex items-center justify-between">
+                    <div>
+                      <div className="font-semibold">Enable ListenBrainz + MusicBrainz Cloud Discovery</div>
+                      <div className="text-xs" style={{ color: 'var(--pw-text-muted)' }}>
+                        Opt-in consent: queries MusicBrainz MBIDs and ListenBrainz CF radio.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={prefs.listenbrainzEnabled}
+                      onChange={(e) => void savePrefs({ ...prefs, listenbrainzEnabled: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="font-medium">ListenBrainz Username (Optional)</span>
+                    <input
+                      type="text"
+                      value={prefs.listenbrainzUsername ?? ''}
+                      placeholder="Your ListenBrainz handle"
+                      onChange={(e) =>
+                        void savePrefs({ ...prefs, listenbrainzUsername: e.target.value || null })
+                      }
+                      className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="font-medium">ListenBrainz User Token (Optional, for opt-in scrobbling)</span>
+                    <input
+                      type="password"
+                      value={prefs.listenbrainzToken ?? ''}
+                      placeholder="Stored locally in SQLite only"
+                      onChange={(e) =>
+                        void savePrefs({ ...prefs, listenbrainzToken: e.target.value || null })
+                      }
+                      className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {settingsTab === 'storage' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4 max-w-2xl text-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">Watched Local Folders ({watchedFolders.length})</span>
+                    <button onClick={handleAddFolder} className="pw-btn-primary px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      <span>Add Folder</span>
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 text-xs">
+                    {watchedFolders.map((f) => (
+                      <div key={f} className="pw-glass-pill px-3 py-2 rounded-xl truncate">
+                        {f}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {settingsTab === 'performance' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-4 max-w-2xl text-sm">
+                  <label className="flex items-center justify-between">
+                    <div>
+                      <div className="font-semibold">Low-Performance Mode (Disable Backdrop Blur)</div>
+                      <div className="text-xs" style={{ color: 'var(--pw-text-muted)' }}>
+                        Keeps Soft Light pastel aesthetic without compositor blur overhead.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={prefs.lowPerformanceMode}
+                      onChange={(e) => void savePrefs({ ...prefs, lowPerformanceMode: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Battery Saver (Reduced Motion + Blur Off)</span>
+                    <input
+                      type="checkbox"
+                      checked={prefs.batterySaver}
+                      onChange={(e) => void savePrefs({ ...prefs, batterySaver: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Close to System Tray</span>
+                    <input
+                      type="checkbox"
+                      checked={prefs.closeToTray}
+                      onChange={(e) => void savePrefs({ ...prefs, closeToTray: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Destroy WebView on Tray Minimize (Low Background RAM)</span>
+                    <input
+                      type="checkbox"
+                      checked={prefs.destroyWebviewOnTray}
+                      onChange={(e) => void savePrefs({ ...prefs, destroyWebviewOnTray: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between">
+                    <span>Launch at Windows Startup</span>
+                    <input
+                      type="checkbox"
+                      checked={prefs.autostartWindows}
+                      onChange={(e) => void savePrefs({ ...prefs, autostartWindows: e.target.checked })}
+                      className="pw-slider w-4 h-4"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {settingsTab === 'about' && (
+                <div className="pw-glass-card rounded-3xl p-5 space-y-2 max-w-2xl text-sm">
+                  <div className="flex items-center gap-2 font-bold text-base">
+                    <Disc3 className="w-5 h-5" style={{ color: 'var(--pw-accent)' }} />
+                    <span>PulseWave 2.0.0-alpha.1 · Soft Light Dynamic Glass</span>
+                  </div>
+                  <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
+                    Independent ad-free desktop music player powered by Rust, Tauri v2, Symphonia, CPAL/WASAPI, Rubato, SQLite FTS5, ListenBrainz, and MusicBrainz.
+                  </p>
+                </div>
+              )}
             </div>
           )}
         </main>
@@ -1280,71 +1628,83 @@ export function App() {
           queue={playback.queue}
           currentIndex={playback.queueIndex}
           onClose={() => setQueueOpen(false)}
-          onSelectIndex={(idx) => handlePlayQueue(playback.queue, idx)}
+          onSelectIndex={(idx) => void handlePlayQueue(playback.queue, idx)}
         />
+
         <EqPanel
           open={eqOpen}
           config={playback.dsp}
+          spectrum={playback.spectrum}
           onClose={() => setEqOpen(false)}
-          onChange={(cfg) => {
-            setPlayback((p) => ({ ...p, dsp: cfg }));
-            if (isTauriRuntime()) musicApi.setDspConfig(cfg).catch((e) => setErrorMsg(String(e)));
+          onChange={(next) => {
+            setPlayback((p) => ({ ...p, dsp: next }));
+            if (isTauriRuntime()) void musicApi.setDspConfig(next);
           }}
           onSelectPreset={async (preset) => {
-            const bands = isTauriRuntime()
-              ? await musicApi.getEqPresetBands(preset)
-              : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            if (!isTauriRuntime()) return;
+            const bands = await musicApi.getEqPresetBands(preset);
             const next = { ...playback.dsp, enabled: true, preset, bandsDb: bands };
             setPlayback((p) => ({ ...p, dsp: next }));
-            if (isTauriRuntime()) musicApi.setDspConfig(next).catch((e) => setErrorMsg(String(e)));
+            await musicApi.setDspConfig(next);
           }}
         />
+
         <LyricsDrawer
           open={lyricsOpen}
           loading={lyricsLoading}
           lyrics={lyrics}
           positionMs={playback.positionMs}
           offsetMs={prefs.lyricOffsetMs}
-          onChangeOffset={(d) => updatePrefs({ ...prefs, lyricOffsetMs: prefs.lyricOffsetMs + d })}
+          onChangeOffset={(delta) => void savePrefs({ ...prefs, lyricOffsetMs: prefs.lyricOffsetMs + delta })}
           onClose={() => setLyricsOpen(false)}
         />
       </div>
 
-      <NowPlayingFull
-        open={fullScreen}
-        state={playback}
-        onClose={() => setFullScreen(false)}
-        onTogglePlay={() =>
-          isTauriRuntime() &&
-          (playback.status === 'playing' ? musicApi.pause() : musicApi.resume())
-        }
-        onNext={() => isTauriRuntime() && musicApi.next()}
-        onPrevious={() => isTauriRuntime() && musicApi.previous()}
-        onSeek={(ms) => isTauriRuntime() && musicApi.seek(ms)}
-      />
+      <div className="px-3 pb-3">
+        <PlayerBar
+          state={playback}
+          queueOpen={queueOpen}
+          eqOpen={eqOpen}
+          lyricsOpen={lyricsOpen}
+          onTogglePlay={() => (playback.status === 'playing' ? void musicApi.pause() : void musicApi.resume())}
+          onNext={() => void musicApi.next()}
+          onPrevious={() => void musicApi.previous()}
+          onSeek={(ms) => void musicApi.seek(ms)}
+          onVolumeChange={(v) => void musicApi.setVolume(v)}
+          onToggleMute={() => void musicApi.setMuted(!playback.muted)}
+          onToggleShuffle={() => void musicApi.toggleShuffle()}
+          onCycleRepeat={() => void musicApi.cycleRepeat()}
+          onToggleQueue={() => {
+            setQueueOpen((v) => !v);
+            setEqOpen(false);
+            setLyricsOpen(false);
+          }}
+          onToggleEq={() => {
+            setEqOpen((v) => !v);
+            setQueueOpen(false);
+            setLyricsOpen(false);
+          }}
+          onToggleLyrics={() => {
+            setLyricsOpen((v) => !v);
+            setQueueOpen(false);
+            setEqOpen(false);
+          }}
+          onOpenFull={() => setFullOpen(true)}
+          onToggleMini={() => setMiniMode(true)}
+        />
+      </div>
 
-      <PlayerBar
+      <NowPlayingFull
+        open={fullOpen}
         state={playback}
-        queueOpen={queueOpen}
-        eqOpen={eqOpen}
-        lyricsOpen={lyricsOpen}
-        onTogglePlay={() => {
-          if (!isTauriRuntime()) return;
-          if (playback.status === 'playing') musicApi.pause();
-          else musicApi.resume();
-        }}
-        onNext={() => isTauriRuntime() && musicApi.next()}
-        onPrevious={() => isTauriRuntime() && musicApi.previous()}
-        onSeek={(ms) => isTauriRuntime() && musicApi.seek(ms)}
-        onVolumeChange={(v) => isTauriRuntime() && musicApi.setVolume(v)}
-        onToggleMute={() => isTauriRuntime() && musicApi.setMuted(!playback.muted)}
-        onToggleShuffle={() => isTauriRuntime() && musicApi.toggleShuffle()}
-        onCycleRepeat={() => isTauriRuntime() && musicApi.cycleRepeat()}
-        onToggleQueue={() => setQueueOpen((q) => !q)}
-        onToggleEq={() => setEqOpen((v) => !v)}
-        onToggleLyrics={() => setLyricsOpen((v) => !v)}
-        onOpenFull={() => setFullScreen(true)}
-        onToggleMini={() => setMiniMode(true)}
+        lyrics={lyrics}
+        onClose={() => setFullOpen(false)}
+        onTogglePlay={() => (playback.status === 'playing' ? void musicApi.pause() : void musicApi.resume())}
+        onNext={() => void musicApi.next()}
+        onPrevious={() => void musicApi.previous()}
+        onSeek={(ms) => void musicApi.seek(ms)}
+        onOpenQueue={() => setQueueOpen(true)}
+        onOpenLyrics={() => setLyricsOpen(true)}
       />
     </div>
   );

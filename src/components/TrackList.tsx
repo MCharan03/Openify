@@ -1,15 +1,18 @@
-import { Heart, Play } from 'lucide-react';
+import { Heart, Play, Trash2 } from 'lucide-react';
 import { formatDuration } from '../services/api';
 import { ArtworkImg } from './ArtworkImg';
-import type { Track } from '../types/music';
+import type { Playlist, Track } from '../types/music';
 
 interface TrackListProps {
   tracks: Track[];
   currentTrackId?: number | null;
   loading?: boolean;
   emptyMessage?: string;
+  playlists?: Playlist[];
   onPlayTrack: (tracks: Track[], index: number) => void;
   onToggleLike: (trackId: number) => void;
+  onAddToPlaylist?: (playlistId: number, trackId: number) => void;
+  onRemoveFromPlaylist?: (trackId: number) => void;
   onOpenAlbum?: (album: string, artist: string) => void;
   onOpenArtist?: (artist: string) => void;
 }
@@ -19,8 +22,11 @@ export function TrackList({
   currentTrackId,
   loading,
   emptyMessage = 'No tracks found.',
+  playlists,
   onPlayTrack,
   onToggleLike,
+  onAddToPlaylist,
+  onRemoveFromPlaylist,
   onOpenAlbum,
   onOpenArtist,
 }: TrackListProps) {
@@ -28,7 +34,7 @@ export function TrackList({
     return (
       <div className="space-y-2 animate-pulse">
         {Array.from({ length: 6 }).map((_, idx) => (
-          <div key={idx} className="h-12 rounded-lg bg-zinc-900/70" />
+          <div key={idx} className="h-12 rounded-2xl pw-glass-card" />
         ))}
       </div>
     );
@@ -36,108 +42,142 @@ export function TrackList({
 
   if (tracks.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center py-16 text-center border border-dashed border-zinc-800 rounded-xl bg-zinc-900/30">
-        <p className="text-sm text-zinc-400">{emptyMessage}</p>
+      <div
+        className="pw-glass-card rounded-3xl flex flex-col items-center justify-center py-14 text-center"
+      >
+        <p className="text-sm font-medium" style={{ color: 'var(--pw-text-secondary)' }}>
+          {emptyMessage}
+        </p>
       </div>
     );
   }
 
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left border-collapse">
+    <div className="w-full overflow-hidden">
+      <table className="w-full table-fixed text-left border-collapse">
         <thead>
-          <tr className="border-b border-zinc-800/80 text-xs uppercase tracking-wider text-zinc-500">
-            <th className="py-2.5 px-3 w-10">#</th>
-            <th className="py-2.5 px-3">Title</th>
-            <th className="py-2.5 px-3 hidden md:table-cell">Album</th>
-            <th className="py-2.5 px-3 hidden sm:table-cell w-20">Format</th>
-            <th className="py-2.5 px-3 w-12"></th>
-            <th className="py-2.5 px-3 w-16 text-right">Time</th>
+          <tr
+            className="text-[11px] uppercase tracking-wider border-b whitespace-nowrap"
+            style={{ color: 'var(--pw-text-muted)', borderColor: 'var(--pw-border-subtle)' }}
+          >
+            <th className="py-2.5 px-2 w-10">#</th>
+            <th className="py-2.5 px-2">Title</th>
+            <th className="py-2.5 px-2 w-44 hidden md:table-cell">Album</th>
+            <th className="py-2.5 px-2 w-24 hidden 2xl:table-cell">Source</th>
+            <th className="py-2.5 px-2 w-24 text-right">Time</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-zinc-900/60">
-          {tracks.map((track, index) => {
-            const isCurrent = currentTrackId === track.id;
+        <tbody className="text-sm">
+          {tracks.map((track, idx) => {
+            const isCurrent = track.id === currentTrackId;
             return (
               <tr
-                key={`${track.id}-${track.filePath}`}
-                onDoubleClick={() => onPlayTrack(tracks, index)}
-                className={`group hover:bg-zinc-900/80 transition-colors cursor-pointer ${
-                  isCurrent ? 'bg-zinc-900/90' : ''
-                }`}
+                key={`${track.id}-${idx}`}
+                onDoubleClick={() => onPlayTrack(tracks, idx)}
+                className="group rounded-2xl transition-colors cursor-pointer"
+                style={{
+                  background: isCurrent ? 'var(--pw-nav-active)' : 'transparent',
+                }}
               >
-                <td className="py-2 px-3 text-xs text-zinc-500">
+                <td className="py-2 px-3 text-xs tabular-nums" style={{ color: 'var(--pw-text-muted)' }}>
                   <button
-                    onClick={() => onPlayTrack(tracks, index)}
+                    onClick={() => onPlayTrack(tracks, idx)}
                     aria-label={`Play ${track.title}`}
-                    className="w-6 h-6 flex items-center justify-center rounded-full group-hover:bg-emerald-500 group-hover:text-zinc-950 transition-colors"
+                    className="pw-focus-ring w-6 h-6 rounded-full flex items-center justify-center cursor-pointer"
+                    style={{ color: isCurrent ? 'var(--pw-accent)' : 'var(--pw-text-secondary)' }}
                   >
-                    <span className="group-hover:hidden">{index + 1}</span>
+                    <span className="group-hover:hidden">{idx + 1}</span>
                     <Play className="w-3.5 h-3.5 hidden group-hover:block fill-current" />
                   </button>
                 </td>
                 <td className="py-2 px-3">
                   <div className="flex items-center gap-3 min-w-0">
-                    <ArtworkImg
-                      src={track.artworkPath}
-                      alt={track.album}
-                      className="w-9 h-9 rounded object-cover shrink-0"
-                      iconClassName="w-4 h-4 text-zinc-500"
-                    />
+                    <div className="w-10 h-10 rounded-xl overflow-hidden shrink-0 shadow-xs">
+                      <ArtworkImg src={track.artworkPath} alt={track.album} className="w-full h-full" />
+                    </div>
                     <div className="min-w-0">
                       <div
-                        className={`text-sm font-medium truncate ${
-                          isCurrent ? 'text-emerald-400' : 'text-zinc-100'
-                        }`}
+                        className="font-semibold truncate text-[13px]"
+                        style={{ color: isCurrent ? 'var(--pw-accent)' : 'var(--pw-text-primary)' }}
                       >
                         {track.title}
                       </div>
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenArtist?.(track.artist);
-                        }}
-                        className="text-xs text-zinc-400 hover:underline truncate block text-left"
+                        onClick={() => onOpenArtist?.(track.artist)}
+                        className="text-xs hover:underline truncate block cursor-pointer"
+                        style={{ color: 'var(--pw-text-secondary)' }}
                       >
                         {track.artist}
                       </button>
                     </div>
                   </div>
                 </td>
-                <td className="py-2 px-3 hidden md:table-cell">
+                <td className="py-2 px-3 hidden md:table-cell text-xs">
                   <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenAlbum?.(track.album, track.albumArtist ?? track.artist);
-                    }}
-                    className="text-sm text-zinc-400 hover:text-zinc-200 hover:underline truncate max-w-[220px] block text-left"
+                    onClick={() => onOpenAlbum?.(track.album, track.artist)}
+                    className="hover:underline truncate max-w-[200px] block cursor-pointer"
+                    style={{ color: 'var(--pw-text-secondary)' }}
                   >
                     {track.album}
                   </button>
                 </td>
-                <td className="py-2 px-3 hidden sm:table-cell">
-                  {track.codec && (
-                    <span className="inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                      {track.codec}
+                <td className="py-2 px-2 hidden 2xl:table-cell whitespace-nowrap">
+                  <span className="pw-glass-pill text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full">
+                    {track.sourceKind === 'local' ? (track.codec ?? 'Local') : track.sourceKind}
+                  </span>
+                </td>
+                <td className="py-2 px-3 text-right">
+                  <div className="flex items-center justify-end gap-2">
+                    {onAddToPlaylist && playlists && playlists.length > 0 && (
+                      <select
+                        aria-label={`Add ${track.title} to playlist`}
+                        defaultValue=""
+                        onChange={(e) => {
+                          const pid = Number(e.target.value);
+                          if (pid > 0) {
+                            onAddToPlaylist(pid, track.id);
+                            e.target.value = '';
+                          }
+                        }}
+                        className="pw-glass-pill rounded-full text-[11px] px-2 py-0.5 cursor-pointer outline-none"
+                        style={{ color: 'var(--pw-text-secondary)' }}
+                      >
+                        <option value="">+ Playlist</option>
+                        {playlists.map((pl) => (
+                          <option key={pl.id} value={pl.id}>
+                            {pl.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {onRemoveFromPlaylist && (
+                      <button
+                        onClick={() => onRemoveFromPlaylist(track.id)}
+                        aria-label={`Remove ${track.title} from playlist`}
+                        title="Remove from playlist"
+                        className="pw-focus-ring p-1 rounded-lg hover:text-rose-600 cursor-pointer"
+                        style={{ color: 'var(--pw-text-muted)' }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onToggleLike(track.id)}
+                      aria-label={track.liked ? `Unlike ${track.title}` : `Like ${track.title}`}
+                      className="pw-focus-ring p-1 rounded-lg cursor-pointer"
+                    >
+                      <Heart
+                        className="w-4 h-4"
+                        style={{
+                          color: track.liked ? '#E11D48' : 'var(--pw-text-muted)',
+                          fill: track.liked ? '#E11D48' : 'none',
+                        }}
+                      />
+                    </button>
+                    <span className="text-xs tabular-nums w-10" style={{ color: 'var(--pw-text-muted)' }}>
+                      {formatDuration(track.durationMs)}
                     </span>
-                  )}
-                </td>
-                <td className="py-2 px-3 text-center">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleLike(track.id);
-                    }}
-                    aria-label={track.liked ? 'Unlike track' : 'Like track'}
-                    className={`p-1 rounded transition-colors ${
-                      track.liked ? 'text-emerald-400' : 'text-zinc-600 hover:text-zinc-300'
-                    }`}
-                  >
-                    <Heart className={`w-4 h-4 ${track.liked ? 'fill-current' : ''}`} />
-                  </button>
-                </td>
-                <td className="py-2 px-3 text-xs text-zinc-400 text-right tabular-nums">
-                  {formatDuration(track.durationMs)}
+                  </div>
                 </td>
               </tr>
             );

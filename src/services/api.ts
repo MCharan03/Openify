@@ -5,10 +5,12 @@ import type {
   ArtistSummary,
   AudioDeviceInfo,
   EqConfig,
+  HybridRecommendationsResult,
   ListeningStats,
   LyricsResult,
   PlaybackStateSnapshot,
   Playlist,
+  ProviderCapability,
   RecommendationMix,
   RemoteArtistResult,
   RemotePlaylistResult,
@@ -123,6 +125,20 @@ export const musicApi = {
   pruneMissingFiles: () => invoke<number>('prune_missing_files'),
   exportPlaylistM3u8: (playlistId: number) =>
     invoke<string>('export_playlist_m3u8', { playlistId }),
+  getProviderCapabilities: () => invoke<ProviderCapability[]>('get_provider_capabilities'),
+  getHybridRecommendations: () =>
+    invoke<HybridRecommendationsResult>('get_hybrid_recommendations'),
+  submitListenBrainzScrobble: (artist: string, track: string, album?: string | null) =>
+    invoke<boolean>('submit_listenbrainz_scrobble', {
+      artist,
+      track,
+      album: album ?? null,
+    }),
+  windowMinimize: () => invoke<void>('app_window_minimize'),
+  windowToggleMaximize: () => invoke<boolean>('app_window_toggle_maximize'),
+  windowClose: () => invoke<void>('app_window_close'),
+  windowSetAlwaysOnTop: (alwaysOnTop: boolean) =>
+    invoke<void>('app_window_set_always_on_top', { alwaysOnTop }),
 };
 
 type boolLike = boolean;

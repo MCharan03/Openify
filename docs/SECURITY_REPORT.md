@@ -1,14 +1,14 @@
-# PulseWave — Phase 3 Security & License Report
+# Security Report — PulseWave 2.0.0-alpha.2 (Phase 5.2)
 
-## 1. Independent Security Audit (`7797bb7d-50d5-4a75-99a8-2ad208b95836`) & Remediations
-* **TLS Certificate Validation**: **PASS** — `0` occurrences of `danger_accept`, `invalid_certs`, or `invalid_hostname` across `src-tauri/src`. All `reqwest::Client` instances enforce strict TLS.
-* **Hardcoded Secrets**: **PASS** — Zero hardcoded credentials or tokens.
-* **Path Traversal (`get_artwork_data_url`)**: **REMEDIATED & PASS** — Initial audit flagged lexical `Path::starts_with`; remediated with `validate_artwork_path` (`Component::ParentDir` rejection + `std::fs::canonicalize` check) and verified via `commands::tests::artwork_path_blocks_traversal`.
-* **Real-Time Audio Callback Lock-Freedom**: **REMEDIATED & PASS** — Replaced `Mutex<PlaybackStatus>` in `SharedAudioMetrics` with lock-free `AtomicU8` (`get_status`/`set_status`).
-* **SQL Injection & FTS5**: **PASS** — All SQLite queries use `rusqlite::params![]`; FTS5 queries strip syntax operators while preserving Unicode combining marks.
-* **Tauri IPC & CSP**: **PASS** — `capabilities/default.json` scoped strictly to `main` window (`core:default`, `dialog:default`); strict CSP in `tauri.conf.json`.
+**Date:** 2026-12-23  
+**Branch:** `phase-5-glass`
 
-## 2. Dependency Audits
-* **Frontend (`npm audit --audit-level=moderate`)**: **PASS** — `found 0 vulnerabilities`.
-* **Rust (`cargo audit --file src-tauri/Cargo.lock`)**: **BLOCKED in agent shell** (`RustSec/advisory-db.git` TLS `UnknownIssuer` via sandbox proxy; run `cargo audit --file src-tauri/Cargo.lock` in a standard terminal).
-* **License Compliance**: Permissive licenses (`MIT`, `Apache-2.0`, `ISC`, `BSD-3-Clause`, `MPL-2.0`); zero GPL-3.0 code copied or linked.
+## 1. Security Audits
+
+| Check | Command / Scope | Result | Details |
+| --- | --- | --- | --- |
+| **RustSec Dependency Audit** | `cargo audit --file src-tauri\Cargo.lock` | **PASS (`0 vulnerabilities`)** | Loaded `1689` advisories; scanned `556` crates. Upgraded `rusqlite` (`0.32` -> `0.44.0`, `libsqlite3-sys 0.41.0`) to patch `RUSTSEC-2026-0459` and `ringbuf` (`0.4.8` -> `0.5.3`) to patch `RUSTSEC-2026-0293`. Only 3 unfixable transitive `unmaintained` warnings (`chrono`, `instant`, `paste`). |
+| **npm Audit** | `npm ci` / `npm audit` | **PARTIAL (`2 high` dev-only)** | Reported `2 high severity vulnerabilities` in dev dependencies after `npm ci` lockfile restore. |
+| **Local Playback Path Guard** | `Database::is_local_path_authorized` | **PASS** | `play_queue_rejects_unindexed_local_path` passes. |
+| **Artwork Cache Isolation** | `validate_artwork_path` | **PASS** | `artwork_path_blocks_traversal` passes. |
+| **CSP & Capabilities** | `tauri.conf.json`, `capabilities/default.json` | **PASS** | `img-src` allows `https:` with `onError` fallback; `connect-src` restricted to Audius, LRCLIB, MusicBrainz, ListenBrainz, Jamendo. |

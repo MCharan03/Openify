@@ -1,6 +1,7 @@
 # Rust / Cargo / Tauri
 target/
 src-tauri/target/
+release/
 Cargo.lock
 *.pdb
 
