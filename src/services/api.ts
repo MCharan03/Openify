@@ -103,6 +103,8 @@ export const musicApi = {
     invoke<RemotePlaylistResult[]>('search_audius_playlists', { query }),
   resolveRemoteStreamUrl: (sourceKind: SourceKind, externalId: string) =>
     invoke<string>('resolve_remote_stream_url', { sourceKind, externalId }),
+  persistRemoteTrack: (track: RemoteTrackResult) =>
+    invoke<Track>('persist_remote_track', { track }),
 
   getRecommendations: () => invoke<RecommendationMix[]>('get_recommendations'),
   getLyrics: (title: string, artist: string, album?: string, durationSecs?: number) =>

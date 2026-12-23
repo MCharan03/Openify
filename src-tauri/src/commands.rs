@@ -14,11 +14,12 @@ use crate::os_integration::set_windows_autostart;
 use crate::playback::PlaybackController;
 use crate::recommendations::{
     generate_hybrid_recommendations, generate_local_mixes, submit_listenbrainz_listen,
+    RecommendationSources,
 };
 use crate::search::intelligent_local_search;
 use crate::sources::{
-    list_provider_capabilities, AudiusSource, InternetArchiveSource, JamendoSource, MusicSource,
-    RadioBrowserSource, SoundCloudSource,
+    list_provider_capabilities, AudiusSource, InternetArchiveSource, JamendoSource, JellyfinSource,
+    MusicSource, OpenSubsonicSource, RadioBrowserSource, SoundCloudSource, WikimediaCommonsSource,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ pub struct AppState {
     pub radio_browser: Arc<RadioBrowserSource>,
     pub jamendo: Arc<JamendoSource>,
     pub soundcloud: Arc<SoundCloudSource>,
+    pub wikimedia: Arc<WikimediaCommonsSource>,
 }
 
 #[tauri::command]
@@ -207,8 +209,90 @@ pub async fn search_unified(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("PULSEWAVE_JAMENDO_CLIENT_ID").ok());
-    if let Some(cid) = jamendo_id {
-        match state.jamendo.search_with_client_id(&trimmed, &cid, 12).await {
+    let sc_id = prefs
+        .soundcloud_client_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PULSEWAVE_SOUNDCLOUD_CLIENT_ID").ok());
+    let os_url = prefs
+        .opensubsonic_url
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    let jf_url = prefs.jellyfin_url.clone().filter(|s| !s.trim().is_empty());
+    let jf_key = prefs
+        .jellyfin_api_key
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+
+    let (wm_res, jam_res, sc_res, os_res, jf_res) = tokio::join!(
+        async {
+            if include_ia {
+                Some(state.wikimedia.search(&trimmed, 10).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(cid) = jamendo_id.as_deref() {
+                Some(state.jamendo.search_with_client_id(&trimmed, cid, 12).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(cid) = sc_id.as_deref() {
+                Some(
+                    state
+                        .soundcloud
+                        .search_with_client_id(&trimmed, cid, 10)
+                        .await,
+                )
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some(url) = os_url {
+                let src = OpenSubsonicSource::new(
+                    url,
+                    prefs.opensubsonic_user.clone().unwrap_or_default(),
+                    prefs.opensubsonic_token.clone().unwrap_or_default(),
+                    prefs.opensubsonic_salt.clone().unwrap_or_default(),
+                );
+                Some(src.search(&trimmed, 15).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if let (Some(url), Some(key)) = (jf_url, jf_key) {
+                let src = JellyfinSource::new(url, key);
+                Some(src.search(&trimmed, 15).await)
+            } else {
+                None
+            }
+        }
+    );
+
+    if let Some(res) = wm_res {
+        match res {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::WikimediaCommons,
+                    available: true,
+                    message: format!("{} files", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::WikimediaCommons,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+    if let Some(res) = jam_res {
+        match res {
             Ok(list) => {
                 statuses.push(ProviderStatus {
                     provider: SourceKind::Jamendo,
@@ -224,14 +308,8 @@ pub async fn search_unified(
             }),
         }
     }
-
-    let sc_id = prefs
-        .soundcloud_client_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("PULSEWAVE_SOUNDCLOUD_CLIENT_ID").ok());
-    if let Some(cid) = sc_id {
-        match state.soundcloud.search_with_client_id(&trimmed, &cid, 10).await {
+    if let Some(res) = sc_res {
+        match res {
             Ok(list) => {
                 statuses.push(ProviderStatus {
                     provider: SourceKind::SoundCloud,
@@ -242,6 +320,40 @@ pub async fn search_unified(
             }
             Err(e) => statuses.push(ProviderStatus {
                 provider: SourceKind::SoundCloud,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+    if let Some(res) = os_res {
+        match res {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::OpenSubsonic,
+                    available: true,
+                    message: format!("{} tracks", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::OpenSubsonic,
+                available: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+    if let Some(res) = jf_res {
+        match res {
+            Ok(list) => {
+                statuses.push(ProviderStatus {
+                    provider: SourceKind::Jellyfin,
+                    available: true,
+                    message: format!("{} tracks", list.len()),
+                });
+                remote_tracks.extend(list);
+            }
+            Err(e) => statuses.push(ProviderStatus {
+                provider: SourceKind::Jellyfin,
                 available: false,
                 message: e.to_string(),
             }),
@@ -475,16 +587,53 @@ pub async fn resolve_remote_stream_url(
     source_kind: SourceKind,
     external_id: String,
 ) -> AppResult<String> {
+    let prefs = load_preferences(&state.db);
     let input = match source_kind {
         SourceKind::Audius => state.audius.resolve_stream(&external_id).await?,
         SourceKind::InternetArchive => state.internet_archive.resolve_stream(&external_id).await?,
+        SourceKind::WikimediaCommons => state.wikimedia.resolve_stream(&external_id).await?,
         SourceKind::RadioBrowser => state.radio_browser.resolve_stream(&external_id).await?,
+        SourceKind::Jamendo => {
+            let cid = prefs
+                .jamendo_client_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("PULSEWAVE_JAMENDO_CLIENT_ID").ok())
+                .unwrap_or_default();
+            state
+                .jamendo
+                .resolve_stream_with_client_id(&external_id, &cid)
+                .await?
+        }
+        SourceKind::OpenSubsonic => {
+            let src = OpenSubsonicSource::new(
+                prefs.opensubsonic_url.unwrap_or_default(),
+                prefs.opensubsonic_user.unwrap_or_default(),
+                prefs.opensubsonic_token.unwrap_or_default(),
+                prefs.opensubsonic_salt.unwrap_or_default(),
+            );
+            src.resolve_stream(&external_id).await?
+        }
+        SourceKind::Jellyfin => {
+            let src = JellyfinSource::new(
+                prefs.jellyfin_url.unwrap_or_default(),
+                prefs.jellyfin_api_key.unwrap_or_default(),
+            );
+            src.resolve_stream(&external_id).await?
+        }
         _ => return Ok(external_id),
     };
     match input {
         crate::sources::AudioStreamInput::RemoteUrl(u) => Ok(u),
         crate::sources::AudioStreamInput::LocalFile(p) => Ok(p.to_string_lossy().to_string()),
     }
+}
+
+#[tauri::command]
+pub fn persist_remote_track(
+    state: State<'_, AppState>,
+    track: RemoteTrackResult,
+) -> AppResult<Track> {
+    state.db.upsert_remote_track(&track)
 }
 
 #[tauri::command]
@@ -614,9 +763,10 @@ pub fn export_playlist_m3u8(state: State<'_, AppState>, playlist_id: i64) -> App
 }
 
 fn load_preferences(db: &Database) -> AppPreferences {
-    db.get_setting("app_preferences")
+    db.get_setting("preferences")
         .ok()
         .flatten()
+        .or_else(|| db.get_setting("app_preferences").ok().flatten())
         .and_then(|s| serde_json::from_str::<AppPreferences>(&s).ok())
         .unwrap_or_default()
 }
@@ -636,10 +786,27 @@ pub fn get_provider_capabilities(state: State<'_, AppState>) -> AppResult<Vec<Pr
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
         || std::env::var("PULSEWAVE_SOUNDCLOUD_CLIENT_ID").is_ok();
+    let os_ok = prefs
+        .opensubsonic_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let jf_ok = prefs
+        .jellyfin_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && prefs
+            .jellyfin_api_key
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
     Ok(list_provider_capabilities(
         jamendo_ok,
         sc_ok,
         prefs.listenbrainz_enabled,
+        os_ok,
+        jf_ok,
     ))
 }
 
@@ -648,7 +815,13 @@ pub async fn get_hybrid_recommendations(
     state: State<'_, AppState>,
 ) -> AppResult<HybridRecommendationsResult> {
     let prefs = load_preferences(&state.db);
-    generate_hybrid_recommendations(&state.db, &prefs, Some(state.audius.as_ref())).await
+    let sources = RecommendationSources {
+        audius: Some(state.audius.as_ref()),
+        internet_archive: Some(state.internet_archive.as_ref()),
+        wikimedia: Some(state.wikimedia.as_ref()),
+        jamendo: Some(state.jamendo.as_ref()),
+    };
+    generate_hybrid_recommendations(&state.db, &prefs, &sources).await
 }
 
 #[tauri::command]

@@ -2,7 +2,6 @@
 target/
 src-tauri/target/
 release/
-Cargo.lock
 *.pdb
 
 # Node / Vite / React

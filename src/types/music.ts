@@ -6,6 +6,7 @@ export type SourceKind =
   | 'opensubsonic'
   | 'jellyfin'
   | 'internet_archive'
+  | 'wikimedia_commons'
   | 'radio_browser';
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -247,6 +248,12 @@ export interface AppPreferences {
   listenbrainzUsername: string | null;
   jamendoClientId: string | null;
   soundcloudClientId: string | null;
+  opensubsonicUrl: string | null;
+  opensubsonicUser: string | null;
+  opensubsonicToken: string | null;
+  opensubsonicSalt: string | null;
+  jellyfinUrl: string | null;
+  jellyfinApiKey: string | null;
 }
 
 export interface ListeningStats {

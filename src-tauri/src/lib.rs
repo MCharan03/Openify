@@ -18,10 +18,11 @@ use db::Database;
 use indexer::spawn_folder_watcher;
 use models::AppPreferences;
 use os_integration::SmtcBridge;
-use playback::PlaybackController;
+use playback::{PlaybackController, SourceResolver};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sources::{
     AudiusSource, InternetArchiveSource, JamendoSource, RadioBrowserSource, SoundCloudSource,
+    WikimediaCommonsSource,
 };
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -41,7 +42,6 @@ pub fn run() {
             let artwork_dir = app_data.join("artwork");
 
             let db = Arc::new(Database::open(&db_path).expect("Failed to open SQLite database"));
-            let playback = Arc::new(PlaybackController::new());
             let audius = Arc::new(
                 AudiusSource::new("PulseWavePlayer").expect("Failed to init AudiusSource"),
             );
@@ -53,6 +53,18 @@ pub fn run() {
             let jamendo = Arc::new(JamendoSource::new().expect("Failed to init JamendoSource"));
             let soundcloud =
                 Arc::new(SoundCloudSource::new().expect("Failed to init SoundCloudSource"));
+            let wikimedia = Arc::new(
+                WikimediaCommonsSource::new().expect("Failed to init WikimediaCommonsSource"),
+            );
+            let resolver = Arc::new(SourceResolver {
+                audius: Arc::clone(&audius),
+                internet_archive: Arc::clone(&internet_archive),
+                radio_browser: Arc::clone(&radio_browser),
+                jamendo: Arc::clone(&jamendo),
+                soundcloud: Arc::clone(&soundcloud),
+                wikimedia: Arc::clone(&wikimedia),
+            });
+            let playback = Arc::new(PlaybackController::with_sources(resolver));
 
             if let Ok(folders) = db.list_watched_folders() {
                 spawn_folder_watcher(Arc::clone(&db), artwork_dir.clone(), folders);
@@ -156,6 +168,7 @@ pub fn run() {
                 radio_browser,
                 jamendo,
                 soundcloud,
+                wikimedia,
             });
 
             Ok(())
@@ -219,6 +232,7 @@ pub fn run() {
             commands::get_audius_artist_tracks,
             commands::search_audius_playlists,
             commands::resolve_remote_stream_url,
+            commands::persist_remote_track,
             commands::get_recommendations,
             commands::get_lyrics,
             commands::lookup_cover_art,

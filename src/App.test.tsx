@@ -59,6 +59,12 @@ describe('PulseWave 2.0 Soft Light Dynamic Glass UI', () => {
       listenbrainzUsername: null,
       jamendoClientId: null,
       soundcloudClientId: null,
+      opensubsonicUrl: null,
+      opensubsonicUser: null,
+      opensubsonicToken: null,
+      opensubsonicSalt: null,
+      jellyfinUrl: null,
+      jellyfinApiKey: null,
     });
     expect(document.documentElement.getAttribute('data-theme')).toBe('soft-light-glass');
     expect(document.documentElement.getAttribute('data-glass-profile')).toBe('eco');

@@ -11,6 +11,7 @@ pub enum SourceKind {
     OpenSubsonic,
     Jellyfin,
     InternetArchive,
+    WikimediaCommons,
     RadioBrowser,
 }
 
@@ -24,6 +25,7 @@ impl SourceKind {
             SourceKind::OpenSubsonic => "opensubsonic",
             SourceKind::Jellyfin => "jellyfin",
             SourceKind::InternetArchive => "internet_archive",
+            SourceKind::WikimediaCommons => "wikimedia_commons",
             SourceKind::RadioBrowser => "radio_browser",
         }
     }
@@ -328,6 +330,18 @@ pub struct AppPreferences {
     pub jamendo_client_id: Option<String>,
     #[serde(default)]
     pub soundcloud_client_id: Option<String>,
+    #[serde(default)]
+    pub opensubsonic_url: Option<String>,
+    #[serde(default)]
+    pub opensubsonic_user: Option<String>,
+    #[serde(default)]
+    pub opensubsonic_token: Option<String>,
+    #[serde(default)]
+    pub opensubsonic_salt: Option<String>,
+    #[serde(default)]
+    pub jellyfin_url: Option<String>,
+    #[serde(default)]
+    pub jellyfin_api_key: Option<String>,
 }
 
 fn default_theme() -> String {
@@ -380,6 +394,12 @@ impl Default for AppPreferences {
             listenbrainz_username: None,
             jamendo_client_id: None,
             soundcloud_client_id: None,
+            opensubsonic_url: None,
+            opensubsonic_user: None,
+            opensubsonic_token: None,
+            opensubsonic_salt: None,
+            jellyfin_url: None,
+            jellyfin_api_key: None,
         }
     }
 }

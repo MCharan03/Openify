@@ -3,7 +3,7 @@ use pulsewave_lib::db::Database;
 use pulsewave_lib::indexer::scan_folder;
 use pulsewave_lib::models::{PlaybackStatus, RepeatMode};
 use pulsewave_lib::playback::PlaybackController;
-use pulsewave_lib::sources::{AudioStreamInput, AudiusSource, MusicSource};
+use pulsewave_lib::sources::{AudiusSource, MusicSource};
 use std::fs::File;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -116,72 +116,13 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
 }
 
 #[tokio::test]
-async fn m1_5_audius_streaming_through_native_audio_engine() {
+async fn m6_offline_invalid_remote_track_error_handling() {
     let audius = AudiusSource::new("PulseWavePlayer").unwrap();
-    match audius.search("synthwave", 3).await {
-        Ok(results) => {
-            assert!(!results.is_empty(), "Expected public Audius search results");
-            assert!(results[0].is_streamable);
-            println!(
-                "AudiusSource HTTPS search succeeded: {} results",
-                results.len()
-            );
-        }
-        Err(e) => {
-            // Inside the agent sandbox, HTTPS_PROXY intercepts TLS with a local CA not in rustls webpki-roots.
-            let msg = e.to_string();
-            println!("AudiusSource HTTPS search note (sandbox proxy): {msg}");
-            assert!(msg.contains("Audius search request failed"));
-        }
-    }
-
-    // Verify native AudioEngine + symphonia MP3 pipeline on the real Audius MP3 stream
-    let mp3_path = std::env::temp_dir().join("pulsewave_audius_test.mp3");
-    if mp3_path.exists() {
-        let engine = AudioEngine::new();
-        let p0 = Instant::now();
-        engine
-            .send(AudioCommand::LoadAndPlay {
-                input: AudioStreamInput::LocalFile(mp3_path),
-                duration_hint_ms: 292_000,
-            })
-            .unwrap();
-
-        let mut started = false;
-        for _ in 0..40 {
-            std::thread::sleep(Duration::from_millis(50));
-            if engine.metrics.get_status() == PlaybackStatus::Playing {
-                started = true;
-                break;
-            }
-        }
-        assert!(
-            started,
-            "Audius MP3 did not reach Playing state in native AudioEngine"
-        );
-        println!("Audius MP3 native decode+start latency: {:?}", p0.elapsed());
-
-        engine.send(AudioCommand::Seek(5_000)).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
-        engine.send(AudioCommand::Pause).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Paused);
-
-        engine.send(AudioCommand::Resume).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Playing);
-
-        engine.send(AudioCommand::Stop).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
-    }
-
-    // Invalid remote track error handling
-    let engine = AudioEngine::new();
     let bad_stream = audius
         .resolve_stream("nonexistent_track_id_00000")
         .await
         .unwrap();
+    let engine = AudioEngine::new();
     engine
         .send(AudioCommand::LoadAndPlay {
             input: bad_stream,
@@ -189,6 +130,51 @@ async fn m1_5_audius_streaming_through_native_audio_engine() {
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
+}
+
+#[tokio::test]
+#[ignore = "live network: requires direct HTTPS access to api.audius.co"]
+async fn m6_live_audius_search_and_native_playback() {
+    let audius = AudiusSource::new("PulseWavePlayer").unwrap();
+    let results = audius
+        .search("synthwave", 3)
+        .await
+        .expect("Live Audius HTTPS search failed");
+    assert!(!results.is_empty(), "Expected public Audius search results");
+    let track = &results[0];
+    assert!(track.is_streamable);
+    let stream_input = audius
+        .resolve_stream(&track.external_id)
+        .await
+        .expect("Live Audius stream resolution failed");
+
+    let engine = AudioEngine::new();
+    let p0 = Instant::now();
+    engine
+        .send(AudioCommand::LoadAndPlay {
+            input: stream_input,
+            duration_hint_ms: track.duration_ms,
+        })
+        .unwrap();
+
+    let mut started = false;
+    for _ in 0..80 {
+        std::thread::sleep(Duration::from_millis(100));
+        if engine.metrics.get_status() == PlaybackStatus::Playing {
+            started = true;
+            break;
+        }
+    }
+    assert!(
+        started,
+        "Live Audius stream did not reach Playing state (last_error={:?})",
+        engine.metrics.last_error.lock().unwrap()
+    );
+    println!("Live Audius playback startup latency: {:?}", p0.elapsed());
+
+    engine.send(AudioCommand::Stop).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
 }
 

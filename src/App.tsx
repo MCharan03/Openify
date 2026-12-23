@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -70,6 +70,12 @@ const DEFAULT_PREFS: AppPreferences = {
   listenbrainzUsername: null,
   jamendoClientId: null,
   soundcloudClientId: null,
+  opensubsonicUrl: null,
+  opensubsonicUser: null,
+  opensubsonicToken: null,
+  opensubsonicSalt: null,
+  jellyfinUrl: null,
+  jellyfinApiKey: null,
 };
 
 const INITIAL_PLAYBACK: PlaybackStateSnapshot = {
@@ -186,6 +192,12 @@ export function App() {
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const scrobbleRef = useRef<{ key: string; listenedMs: number; lastTickAt: number; submitted: boolean }>({
+    key: '',
+    listenedMs: 0,
+    lastTickAt: 0,
+    submitted: false,
+  });
 
   const refreshLibrary = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -263,7 +275,7 @@ export function App() {
     void DynamicThemeEngine.updateForTrack(src, prefs);
   }, [playback.currentTrack?.artworkPath, prefs]);
 
-  // Fetch lyrics + optional opt-in ListenBrainz scrobble on track change
+  // Fetch lyrics on track change (scrobbling happens only on qualified listening below)
   useEffect(() => {
     const t = playback.currentTrack;
     if (!t || !isTauriRuntime()) {
@@ -284,13 +296,43 @@ export function App() {
         if (active) setLyricsLoading(false);
       });
 
-    if (prefs.listenbrainzEnabled && prefs.listenbrainzToken && t.sourceKind !== 'radio_browser') {
-      void musicApi.submitListenBrainzScrobble(t.artist, t.title, t.album).catch(() => undefined);
-    }
     return () => {
       active = false;
     };
-  }, [playback.currentTrack?.id, playback.currentTrack?.title, prefs.listenbrainzEnabled, prefs.listenbrainzToken]);
+  }, [playback.currentTrack?.id, playback.currentTrack?.title]);
+
+  // Qualified ListenBrainz scrobbling: submit once after playing >= min(50% duration, 4 minutes),
+  // requiring duration >= 30s and excluding live radio streams.
+  useEffect(() => {
+    const t = playback.currentTrack;
+    if (!t || !isTauriRuntime() || !prefs.listenbrainzEnabled || !prefs.listenbrainzToken) return;
+    if (t.sourceKind === 'radio_browser' || playback.durationMs < 30_000) return;
+
+    const key = `${t.sourceKind}:${t.externalId ?? t.filePath}`;
+    const now = Date.now();
+    if (scrobbleRef.current.key !== key) {
+      scrobbleRef.current = { key, listenedMs: 0, lastTickAt: now, submitted: false };
+      return;
+    }
+    if (playback.status === 'playing') {
+      const delta = Math.min(2000, Math.max(0, now - scrobbleRef.current.lastTickAt));
+      scrobbleRef.current.listenedMs += delta;
+    }
+    scrobbleRef.current.lastTickAt = now;
+
+    const thresholdMs = Math.min(Math.floor(playback.durationMs / 2), 240_000);
+    if (!scrobbleRef.current.submitted && scrobbleRef.current.listenedMs >= thresholdMs) {
+      scrobbleRef.current.submitted = true;
+      void musicApi.submitListenBrainzScrobble(t.artist, t.title, t.album).catch(() => undefined);
+    }
+  }, [
+    playback.currentTrack?.id,
+    playback.status,
+    playback.positionMs,
+    playback.durationMs,
+    prefs.listenbrainzEnabled,
+    prefs.listenbrainzToken,
+  ]);
 
   // Debounced unified search
   useEffect(() => {
@@ -369,21 +411,39 @@ export function App() {
   };
 
   const handlePlayRemote = async (list: RemoteTrackResult[], index: number) => {
-    const mapped = list.map((rt, i) => remoteToTrack(rt, i));
+    if (!isTauriRuntime()) return;
+    const mapped = await Promise.all(
+      list.map(async (rt, i) => {
+        try {
+          return await musicApi.persistRemoteTrack(rt);
+        } catch {
+          return remoteToTrack(rt, i);
+        }
+      }),
+    );
     await handlePlayQueue(mapped, index);
+    await refreshLibrary();
   };
 
   const handlePlayHybridMix = async (mix: HybridMix) => {
     const playable: Track[] = [];
-    mix.items.forEach((item, idx) => {
+    for (let idx = 0; idx < mix.items.length; idx++) {
+      const item = mix.items[idx];
       if (item.localTrack) playable.push(item.localTrack);
-      else if (item.remoteTrack) playable.push(remoteToTrack(item.remoteTrack, idx));
-    });
+      else if (item.remoteTrack) {
+        try {
+          playable.push(await musicApi.persistRemoteTrack(item.remoteTrack));
+        } catch {
+          playable.push(remoteToTrack(item.remoteTrack, idx));
+        }
+      }
+    }
     if (playable.length === 0) {
       setStatusMessage('This mix currently has metadata-only entries with no playable source connected.');
       return;
     }
     await handlePlayQueue(playable, 0);
+    await refreshLibrary();
   };
 
   const handleToggleLike = async (trackId: number) => {
@@ -1461,6 +1521,78 @@ export function App() {
                           placeholder="Optional authorized SoundCloud client_id"
                           onChange={(e) =>
                             void savePrefs({ ...prefs, soundcloudClientId: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">Navidrome / OpenSubsonic URL</span>
+                        <input
+                          type="text"
+                          value={prefs.opensubsonicUrl ?? ''}
+                          placeholder="https://music.example.com"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, opensubsonicUrl: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">OpenSubsonic Username</span>
+                        <input
+                          type="text"
+                          value={prefs.opensubsonicUser ?? ''}
+                          placeholder="Username"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, opensubsonicUser: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">OpenSubsonic Token (MD5 auth)</span>
+                        <input
+                          type="password"
+                          value={prefs.opensubsonicToken ?? ''}
+                          placeholder="md5(password + salt)"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, opensubsonicToken: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">OpenSubsonic Salt</span>
+                        <input
+                          type="text"
+                          value={prefs.opensubsonicSalt ?? ''}
+                          placeholder="Auth salt"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, opensubsonicSalt: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">Jellyfin Server URL</span>
+                        <input
+                          type="text"
+                          value={prefs.jellyfinUrl ?? ''}
+                          placeholder="https://jellyfin.example.com"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, jellyfinUrl: e.target.value || null })
+                          }
+                          className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">Jellyfin API Key</span>
+                        <input
+                          type="password"
+                          value={prefs.jellyfinApiKey ?? ''}
+                          placeholder="Stored locally in SQLite only"
+                          onChange={(e) =>
+                            void savePrefs({ ...prefs, jellyfinApiKey: e.target.value || null })
                           }
                           className="pw-glass-pill w-full px-3 py-2 rounded-xl outline-none"
                         />

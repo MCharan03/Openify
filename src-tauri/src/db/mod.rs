@@ -298,6 +298,85 @@ impl Database {
         Ok((true, false, false))
     }
 
+    /// Persists or updates a remote track using a stable provider-specific identity (`remote://<source>/<external_id>`),
+    /// preserving liked state, playlists, play counts, and skip counts across sessions.
+    pub fn upsert_remote_track(&self, rt: &crate::models::RemoteTrackResult) -> AppResult<Track> {
+        let source_str = rt.source_kind.as_str();
+        let synthetic_path = format!("remote://{source_str}/{}", rt.external_id);
+        let album = rt
+            .album
+            .clone()
+            .unwrap_or_else(|| match rt.source_kind {
+                crate::models::SourceKind::RadioBrowser => "Live Radio".into(),
+                _ => source_str.to_string(),
+            });
+        let codec = if rt.source_kind == crate::models::SourceKind::RadioBrowser {
+            "LIVE"
+        } else {
+            "STREAM"
+        };
+        let now = now_epoch();
+
+        let existing_id: Option<i64> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id FROM tracks WHERE file_path = ?1 OR (source_kind = ?2 AND external_id = ?3) LIMIT 1",
+                params![synthetic_path, source_str, rt.external_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+
+        let id = if let Some(id) = existing_id {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tracks SET
+                    title = ?1, artist = ?2, album = ?3, genre = ?4,
+                    duration_ms = ?5, artwork_path = COALESCE(?6, artwork_path),
+                    codec = ?7, modified_at = ?8
+                 WHERE id = ?9",
+                params![
+                    rt.title,
+                    rt.artist,
+                    album,
+                    rt.genre,
+                    rt.duration_ms as i64,
+                    rt.artwork_url,
+                    codec,
+                    now,
+                    id,
+                ],
+            )?;
+            id
+        } else {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tracks (
+                    source_kind, external_id, file_path, file_hash, title, artist, album,
+                    genre, duration_ms, codec, artwork_path, added_at, modified_at
+                ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    source_str,
+                    rt.external_id,
+                    synthetic_path,
+                    rt.title,
+                    rt.artist,
+                    album,
+                    rt.genre,
+                    rt.duration_ms as i64,
+                    codec,
+                    rt.artwork_url,
+                    now,
+                    now,
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        self.get_track(id)?
+            .ok_or_else(|| crate::error::AppError::NotFound("Failed to load persisted remote track".into()))
+    }
+
     fn map_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         Ok(Track {
             id: row.get(0)?,
@@ -873,5 +952,39 @@ mod tests {
 
         db.toggle_like(hits[0].id).unwrap();
         assert_eq!(db.list_liked_tracks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upsert_remote_track_preserves_likes_and_playlists() {
+        use crate::models::{RemoteTrackResult, SourceKind};
+        let db = Database::open_in_memory().unwrap();
+        let rt = RemoteTrackResult {
+            source_kind: SourceKind::InternetArchive,
+            external_id: "gd1977-05-08".into(),
+            title: "Morning Dew".into(),
+            artist: "Grateful Dead".into(),
+            album: Some("Archive Audio".into()),
+            duration_ms: 600_000,
+            artwork_url: None,
+            stream_url: "ia://gd1977-05-08".into(),
+            genre: Some("Public Domain".into()),
+            is_streamable: true,
+            availability: Some("full_track".into()),
+            is_exact_recording: false,
+        };
+        let saved = db.upsert_remote_track(&rt).unwrap();
+        assert!(saved.id > 0);
+        assert_eq!(saved.file_path, "remote://internet_archive/gd1977-05-08");
+        db.toggle_like(saved.id).unwrap();
+        let pl = db.create_playlist("Online Favs", None).unwrap();
+        db.add_track_to_playlist(pl.id, saved.id).unwrap();
+        db.record_play(saved.id).unwrap();
+
+        // Re-upserting must return the same persistent ID and preserve liked/playlist/play_count
+        let saved2 = db.upsert_remote_track(&rt).unwrap();
+        assert_eq!(saved2.id, saved.id);
+        assert!(saved2.liked);
+        assert_eq!(saved2.play_count, 1);
+        assert_eq!(db.list_playlist_tracks(pl.id).unwrap().len(), 1);
     }
 }

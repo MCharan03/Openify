@@ -452,6 +452,7 @@ struct IaDoc {
     identifier: String,
     title: Option<String>,
     creator: Option<serde_json::Value>,
+    licenseurl: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -504,6 +505,7 @@ impl MusicSource for InternetArchiveSource {
                 ("fl[]", "identifier"),
                 ("fl[]", "title"),
                 ("fl[]", "creator"),
+                ("fl[]", "licenseurl"),
             ])
             .send()
             .await
@@ -535,6 +537,20 @@ impl MusicSource for InternetArchiveSource {
                         .to_string(),
                     _ => "Internet Archive".to_string(),
                 };
+                let license_genre = d
+                    .licenseurl
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .map(|u| {
+                        if u.contains("creativecommons") {
+                            "Creative Commons".to_string()
+                        } else if u.contains("publicdomain") {
+                            "Public Domain".to_string()
+                        } else {
+                            "Archive Audio".to_string()
+                        }
+                    })
+                    .or_else(|| Some("Archive Audio".into()));
                 RemoteTrackResult {
                     source_kind: SourceKind::InternetArchive,
                     external_id: d.identifier.clone(),
@@ -544,10 +560,10 @@ impl MusicSource for InternetArchiveSource {
                     duration_ms: 0,
                     artwork_url: Some(format!("https://archive.org/services/img/{}", d.identifier)),
                     stream_url: format!("ia://{}", d.identifier),
-                    genre: None,
+                    genre: license_genre,
                     is_streamable: true,
                     availability: Some("full_track".into()),
-                    is_exact_recording: true,
+                    is_exact_recording: false,
                 }
             })
             .collect())
@@ -589,6 +605,54 @@ pub struct OpenSubsonicSource {
     pub username: String,
     pub token: String,
     pub salt: String,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicEnvelope {
+    #[serde(rename = "subsonic-response")]
+    subsonic_response: SubsonicBody,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubsonicBody {
+    status: String,
+    search_result3: Option<SubsonicSearch3>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubsonicSearch3 {
+    song: Option<Vec<SubsonicSong>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubsonicSong {
+    id: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: Option<u64>,
+    cover_art: Option<String>,
+    genre: Option<String>,
+}
+
+impl OpenSubsonicSource {
+    pub fn new(base_url: String, username: String, token: String, salt: String) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("PulseWave/2.0.0")
+            .build()
+            .unwrap_or_default();
+        Self {
+            base_url,
+            username,
+            token,
+            salt,
+            client,
+        }
+    }
 }
 
 #[async_trait]
@@ -601,13 +665,80 @@ impl MusicSource for OpenSubsonicSource {
         SourceKind::OpenSubsonic
     }
 
-    async fn search(&self, _query: &str, _limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+    async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
         if self.base_url.trim().is_empty() {
             return Err(AppError::Source(
                 "OpenSubsonic server URL not configured".into(),
             ));
         }
-        Ok(Vec::new())
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = self.base_url.trim_end_matches('/');
+        let resp = self
+            .client
+            .get(format!("{base}/rest/search3.view"))
+            .query(&[
+                ("query", trimmed),
+                ("songCount", &limit.min(30).to_string()),
+                ("u", self.username.as_str()),
+                ("t", self.token.as_str()),
+                ("s", self.salt.as_str()),
+                ("v", "1.16.1"),
+                ("c", "PulseWave"),
+                ("f", "json"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("OpenSubsonic search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "OpenSubsonic HTTP {}",
+                resp.status()
+            )));
+        }
+        let env: SubsonicEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid OpenSubsonic JSON: {e}")))?;
+        if env.subsonic_response.status != "ok" {
+            return Err(AppError::Source("OpenSubsonic returned non-ok status".into()));
+        }
+        let songs = env
+            .subsonic_response
+            .search_result3
+            .and_then(|s| s.song)
+            .unwrap_or_default();
+        Ok(songs
+            .into_iter()
+            .map(|s| {
+                let artwork_url = s.cover_art.map(|c| {
+                    format!(
+                        "{base}/rest/getCoverArt.view?id={c}&u={}&t={}&s={}&v=1.16.1&c=PulseWave",
+                        self.username, self.token, self.salt
+                    )
+                });
+                let stream_url = format!(
+                    "{base}/rest/stream.view?id={}&u={}&t={}&s={}&v=1.16.1&c=PulseWave",
+                    s.id, self.username, self.token, self.salt
+                );
+                RemoteTrackResult {
+                    source_kind: SourceKind::OpenSubsonic,
+                    external_id: s.id,
+                    title: s.title,
+                    artist: s.artist.unwrap_or_else(|| "Unknown Artist".into()),
+                    album: s.album,
+                    duration_ms: s.duration.unwrap_or(0) * 1000,
+                    artwork_url,
+                    stream_url,
+                    genre: s.genre,
+                    is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: true,
+                }
+            })
+            .collect())
     }
 
     async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
@@ -617,7 +748,7 @@ impl MusicSource for OpenSubsonicSource {
             ));
         }
         Ok(AudioStreamInput::RemoteUrl(format!(
-            "{}/rest/stream?id={}&u={}&t={}&s={}&v=1.16.1&c=PulseWave",
+            "{}/rest/stream.view?id={}&u={}&t={}&s={}&v=1.16.1&c=PulseWave",
             self.base_url.trim_end_matches('/'),
             external_id,
             self.username,
@@ -631,6 +762,39 @@ impl MusicSource for OpenSubsonicSource {
 pub struct JellyfinSource {
     pub base_url: String,
     pub api_key: String,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct JellyfinSearchResponse {
+    items: Vec<JellyfinItemDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct JellyfinItemDto {
+    id: String,
+    name: String,
+    album: Option<String>,
+    artists: Option<Vec<String>>,
+    run_time_ticks: Option<u64>,
+    genres: Option<Vec<String>>,
+}
+
+impl JellyfinSource {
+    pub fn new(base_url: String, api_key: String) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("PulseWave/2.0.0")
+            .build()
+            .unwrap_or_default();
+        Self {
+            base_url,
+            api_key,
+            client,
+        }
+    }
 }
 
 #[async_trait]
@@ -643,19 +807,75 @@ impl MusicSource for JellyfinSource {
         SourceKind::Jellyfin
     }
 
-    async fn search(&self, _query: &str, _limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
-        if self.base_url.trim().is_empty() {
+    async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        if self.base_url.trim().is_empty() || self.api_key.trim().is_empty() {
             return Err(AppError::Source(
-                "Jellyfin server URL not configured".into(),
+                "Jellyfin server URL or API key not configured".into(),
             ));
         }
-        Ok(Vec::new())
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = self.base_url.trim_end_matches('/');
+        let resp = self
+            .client
+            .get(format!("{base}/Items"))
+            .query(&[
+                ("searchTerm", trimmed),
+                ("IncludeItemTypes", "Audio"),
+                ("Recursive", "true"),
+                ("Limit", &limit.min(30).to_string()),
+                ("api_key", self.api_key.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("Jellyfin search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!("Jellyfin HTTP {}", resp.status())));
+        }
+        let parsed: JellyfinSearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Jellyfin JSON: {e}")))?;
+        Ok(parsed
+            .items
+            .into_iter()
+            .map(|item| {
+                let artist = item
+                    .artists
+                    .and_then(|v| v.into_iter().next())
+                    .unwrap_or_else(|| "Unknown Artist".into());
+                let genre = item.genres.and_then(|v| v.into_iter().next());
+                let duration_ms = item.run_time_ticks.unwrap_or(0) / 10_000;
+                RemoteTrackResult {
+                    source_kind: SourceKind::Jellyfin,
+                    external_id: item.id.clone(),
+                    title: item.name,
+                    artist,
+                    album: item.album,
+                    duration_ms,
+                    artwork_url: Some(format!(
+                        "{base}/Items/{}/Images/Primary?api_key={}",
+                        item.id, self.api_key
+                    )),
+                    stream_url: format!(
+                        "{base}/Audio/{}/stream?static=true&api_key={}",
+                        item.id, self.api_key
+                    ),
+                    genre,
+                    is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: true,
+                }
+            })
+            .collect())
     }
 
     async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
-        if self.base_url.trim().is_empty() {
+        if self.base_url.trim().is_empty() || self.api_key.trim().is_empty() {
             return Err(AppError::Source(
-                "Jellyfin server URL not configured".into(),
+                "Jellyfin server URL or API key not configured".into(),
             ));
         }
         Ok(AudioStreamInput::RemoteUrl(format!(
@@ -926,10 +1146,207 @@ impl JamendoSource {
                     genre: Some("Creative Commons".into()),
                     is_streamable: true,
                     availability: Some("full_track".into()),
-                    is_exact_recording: true,
+                    is_exact_recording: false,
                 })
             })
             .collect())
+    }
+
+    pub async fn resolve_stream_with_client_id(
+        &self,
+        track_id: &str,
+        client_id: &str,
+    ) -> AppResult<AudioStreamInput> {
+        let trimmed_id = client_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Jamendo Client ID is not configured".into(),
+            ));
+        }
+        let resp = self
+            .client
+            .get("https://api.jamendo.com/v3.0/tracks/")
+            .query(&[
+                ("client_id", trimmed_id),
+                ("format", "json"),
+                ("id", track_id),
+                ("audioformat", "mp32"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("Jamendo resolve failed: {e}")))?;
+        let parsed: JamendoTracksResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Jamendo JSON: {e}")))?;
+        let url = parsed
+            .results
+            .into_iter()
+            .next()
+            .and_then(|t| t.audio)
+            .filter(|u| u.starts_with("http"))
+            .ok_or_else(|| AppError::NotFound("Jamendo stream URL unavailable".into()))?;
+        Ok(AudioStreamInput::RemoteUrl(url))
+    }
+}
+
+/// Wikimedia Commons openly licensed audio adapter (CC0 / CC-BY / CC-BY-SA / Public Domain).
+pub struct WikimediaCommonsSource {
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmQueryResponse {
+    query: Option<WmQueryBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmQueryBody {
+    pages: Option<std::collections::HashMap<String, WmPageDto>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmPageDto {
+    title: String,
+    imageinfo: Option<Vec<WmImageInfoDto>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmImageInfoDto {
+    url: Option<String>,
+    mime: Option<String>,
+    duration: Option<f64>,
+    extmetadata: Option<WmExtMetaDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmExtMetaDto {
+    #[serde(rename = "LicenseShortName")]
+    license_short_name: Option<WmMetaVal>,
+    #[serde(rename = "Artist")]
+    artist: Option<WmMetaVal>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WmMetaVal {
+    value: Option<String>,
+}
+
+impl WikimediaCommonsSource {
+    pub fn new() -> AppResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("PulseWave/2.0.0 (https://github.com/MCharan03/Openify)")
+            .build()
+            .map_err(|e| AppError::Source(format!("Failed to build Wikimedia client: {e}")))?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait]
+impl MusicSource for WikimediaCommonsSource {
+    fn id(&self) -> &str {
+        "wikimedia-commons"
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::WikimediaCommons
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> AppResult<Vec<RemoteTrackResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let gsrsearch = format!("filetype:audio {trimmed}");
+        let resp = self
+            .client
+            .get("https://commons.wikimedia.org/w/api.php")
+            .query(&[
+                ("action", "query"),
+                ("generator", "search"),
+                ("gsrnamespace", "6"),
+                ("gsrsearch", gsrsearch.as_str()),
+                ("gsrlimit", &limit.min(15).to_string()),
+                ("prop", "imageinfo"),
+                ("iiprop", "url|mime|duration|extmetadata"),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Source(format!("Wikimedia Commons search failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Source(format!(
+                "Wikimedia Commons HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: WmQueryResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Source(format!("Invalid Wikimedia JSON: {e}")))?;
+        let pages = parsed.query.and_then(|q| q.pages).unwrap_or_default();
+        Ok(pages
+            .into_values()
+            .filter_map(|p| {
+                let info = p.imageinfo?.into_iter().next()?;
+                let url = info.url?;
+                let mime = info.mime.as_deref().unwrap_or("");
+                if !mime.starts_with("audio/") && !url.ends_with(".ogg") && !url.ends_with(".flac") && !url.ends_with(".mp3") {
+                    return None;
+                }
+                let license = info
+                    .extmetadata
+                    .as_ref()
+                    .and_then(|m| m.license_short_name.as_ref())
+                    .and_then(|v| v.value.clone())
+                    .unwrap_or_else(|| "Open License".into());
+                let raw_artist = info
+                    .extmetadata
+                    .as_ref()
+                    .and_then(|m| m.artist.as_ref())
+                    .and_then(|v| v.value.clone())
+                    .unwrap_or_else(|| "Wikimedia Contributor".into());
+                let artist = raw_artist
+                    .replace(|c: char| c == '<' || c == '>', " ")
+                    .split_whitespace()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let clean_title = p
+                    .title
+                    .strip_prefix("File:")
+                    .unwrap_or(&p.title)
+                    .rsplit_once('.')
+                    .map(|(stem, _)| stem.replace('_', " "))
+                    .unwrap_or(p.title);
+                Some(RemoteTrackResult {
+                    source_kind: SourceKind::WikimediaCommons,
+                    external_id: url.clone(),
+                    title: clean_title,
+                    artist: if artist.is_empty() {
+                        "Wikimedia Contributor".into()
+                    } else {
+                        artist
+                    },
+                    album: Some(format!("Wikimedia Commons ({license})")),
+                    duration_ms: (info.duration.unwrap_or(0.0) * 1000.0) as u64,
+                    artwork_url: None,
+                    stream_url: url,
+                    genre: Some(license),
+                    is_streamable: true,
+                    availability: Some("full_track".into()),
+                    is_exact_recording: false,
+                })
+            })
+            .collect())
+    }
+
+    async fn resolve_stream(&self, external_id: &str) -> AppResult<AudioStreamInput> {
+        if !external_id.starts_with("https://") {
+            return Err(AppError::InvalidInput("Invalid Wikimedia audio URL".into()));
+        }
+        Ok(AudioStreamInput::RemoteUrl(external_id.to_string()))
     }
 }
 
@@ -1034,6 +1451,8 @@ pub fn list_provider_capabilities(
     jamendo_configured: bool,
     soundcloud_configured: bool,
     listenbrainz_enabled: bool,
+    opensubsonic_configured: bool,
+    jellyfin_configured: bool,
 ) -> Vec<ProviderCapability> {
     vec![
         ProviderCapability {
@@ -1115,6 +1534,19 @@ pub fn list_provider_capabilities(
             enabled: soundcloud_configured,
         },
         ProviderCapability {
+            provider: "wikimedia_commons".into(),
+            display_name: "Wikimedia Commons".into(),
+            full_track_playback: true,
+            preview_only: false,
+            live_radio: false,
+            auth_required: false,
+            subscription_required: false,
+            audio_quality: "OGG / FLAC / WAV".into(),
+            native_dsp_compatible: true,
+            restrictions: "Openly licensed (CC0/CC-BY/CC-BY-SA/PD) with attribution".into(),
+            enabled: true,
+        },
+        ProviderCapability {
             provider: "opensubsonic".into(),
             display_name: "Navidrome / OpenSubsonic".into(),
             full_track_playback: true,
@@ -1125,7 +1557,7 @@ pub fn list_provider_capabilities(
             audio_quality: "Lossless / Original".into(),
             native_dsp_compatible: true,
             restrictions: "Self-hosted personal server".into(),
-            enabled: true,
+            enabled: opensubsonic_configured,
         },
         ProviderCapability {
             provider: "jellyfin".into(),
@@ -1138,7 +1570,7 @@ pub fn list_provider_capabilities(
             audio_quality: "Lossless / Original".into(),
             native_dsp_compatible: true,
             restrictions: "Self-hosted personal server".into(),
-            enabled: true,
+            enabled: jellyfin_configured,
         },
         ProviderCapability {
             provider: "listenbrainz".into(),
@@ -1162,7 +1594,7 @@ mod tests {
 
     #[test]
     fn provider_capabilities_reflect_configuration_and_restrictions() {
-        let caps = list_provider_capabilities(false, false, true);
+        let caps = list_provider_capabilities(false, false, true, false, false);
         let rb = caps.iter().find(|c| c.provider == "radio_browser").unwrap();
         assert!(rb.live_radio);
         assert!(!rb.full_track_playback);
