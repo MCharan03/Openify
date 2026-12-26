@@ -3129,6 +3129,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "walkdir",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

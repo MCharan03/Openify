@@ -1,101 +1,17 @@
+mod checkpoint;
 use crate::audio::{AudioCommand, AudioEngine};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::models::{AppPreferences, PlaybackStateSnapshot, RepeatMode, Track};
-use crate::sources::{
-    AudioStreamInput, AudiusSource, InternetArchiveSource, JamendoSource, JellyfinSource,
-    MusicSource, OpenSubsonicSource, RadioBrowserSource, SoundCloudSource,
-    WikimediaCommonsSource,
-};
+use crate::models::{PlaybackStateSnapshot, RepeatMode, Track};
+mod resolver;
+pub use resolver::SourceResolver;
+use crate::sources::AudioStreamInput;
 use rand::seq::SliceRandom;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub struct SourceResolver {
-    pub audius: Arc<AudiusSource>,
-    pub internet_archive: Arc<InternetArchiveSource>,
-    pub radio_browser: Arc<RadioBrowserSource>,
-    pub jamendo: Arc<JamendoSource>,
-    pub soundcloud: Arc<SoundCloudSource>,
-    pub wikimedia: Arc<WikimediaCommonsSource>,
-}
-
-impl SourceResolver {
-    fn resolve_blocking(&self, track: &Track, db: &Database) -> AppResult<AudioStreamInput> {
-        let ext = track
-            .external_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| track.file_path.strip_prefix("ia://"))
-            .unwrap_or(&track.file_path);
-
-        let prefs = db
-            .get_setting("preferences")
-            .ok()
-            .flatten()
-            .or_else(|| db.get_setting("app_preferences").ok().flatten())
-            .and_then(|s| serde_json::from_str::<AppPreferences>(&s).ok())
-            .unwrap_or_default();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| AppError::Source(format!("Failed to build resolver runtime: {e}")))?;
-
-        match track.source_kind.as_str() {
-            "audius" => rt.block_on(self.audius.resolve_stream(ext)),
-            "internet_archive" => rt.block_on(self.internet_archive.resolve_stream(ext)),
-            "wikimedia_commons" => rt.block_on(self.wikimedia.resolve_stream(ext)),
-            "radio_browser" => rt.block_on(self.radio_browser.resolve_stream(
-                if track.file_path.starts_with("http") {
-                    &track.file_path
-                } else {
-                    ext
-                },
-            )),
-            "jamendo" => {
-                if track.file_path.starts_with("http") {
-                    return Ok(AudioStreamInput::RemoteUrl(track.file_path.clone()));
-                }
-                let cid = prefs
-                    .jamendo_client_id
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| std::env::var("PULSEWAVE_JAMENDO_CLIENT_ID").ok())
-                    .unwrap_or_default();
-                rt.block_on(self.jamendo.resolve_stream_with_client_id(ext, &cid))
-            }
-            "opensubsonic" => {
-                let src = OpenSubsonicSource::new(
-                    prefs.opensubsonic_url.unwrap_or_default(),
-                    prefs.opensubsonic_user.unwrap_or_default(),
-                    prefs.opensubsonic_token.unwrap_or_default(),
-                    prefs.opensubsonic_salt.unwrap_or_default(),
-                );
-                rt.block_on(src.resolve_stream(ext))
-            }
-            "jellyfin" => {
-                let src = JellyfinSource::new(
-                    prefs.jellyfin_url.unwrap_or_default(),
-                    prefs.jellyfin_api_key.unwrap_or_default(),
-                );
-                rt.block_on(src.resolve_stream(ext))
-            }
-            _ => {
-                if track.file_path.starts_with("http://") || track.file_path.starts_with("https://")
-                {
-                    Ok(AudioStreamInput::RemoteUrl(track.file_path.clone()))
-                } else {
-                    Err(AppError::Source(format!(
-                        "Unsupported remote source kind: {}",
-                        track.source_kind
-                    )))
-                }
-            }
-        }
-    }
-}
-
 pub struct PlaybackController {
+    pending_seek: Mutex<Option<u64>>,
     pub engine: AudioEngine,
     queue: Mutex<Vec<Track>>,
     queue_index: Mutex<Option<usize>>,
@@ -107,6 +23,7 @@ pub struct PlaybackController {
 impl PlaybackController {
     pub fn new() -> Self {
         Self {
+            pending_seek: Mutex::new(None),
             engine: AudioEngine::new(),
             queue: Mutex::new(Vec::new()),
             queue_index: Mutex::new(None),
@@ -118,6 +35,7 @@ impl PlaybackController {
 
     pub fn with_sources(resolver: Arc<SourceResolver>) -> Self {
         Self {
+            pending_seek: Mutex::new(None),
             engine: AudioEngine::new(),
             queue: Mutex::new(Vec::new()),
             queue_index: Mutex::new(None),
@@ -139,34 +57,30 @@ impl PlaybackController {
             ));
         }
         let target = tracks[start_index].clone();
-        *self.queue.lock().unwrap() = tracks;
+        self.start_track(&target, db)?;
+        let mut queue = self.queue.lock().unwrap();
+        *queue = tracks;
         *self.queue_index.lock().unwrap() = Some(start_index);
-
-        self.start_track(&target, db)
+        Ok(())
     }
 
     fn start_track(&self, track: &Track, db: &Database) -> AppResult<()> {
-        let input = if track.source_kind == "local" {
-            if !db.is_local_path_authorized(&track.file_path) {
-                return Err(AppError::InvalidInput(
-                    "Local file path is not in an indexed or watched library folder".into(),
-                ));
-            }
-            AudioStreamInput::LocalFile(PathBuf::from(&track.file_path))
+        let indexed = db.get_track(track.id)?.filter(|row| row.file_path == track.file_path && row.source_kind == track.source_kind);
+        let track = indexed.as_ref().ok_or_else(|| AppError::InvalidInput("Track is no longer indexed.".into()))?;
+        let local = db.local_recording_source(track)?;
+        let input = if let Some(path) = local {
+            AudioStreamInput::LocalFile(PathBuf::from(path))
+        } else if track.source_kind == "local" {
+            return Err(AppError::InvalidInput("Recording unavailable. Reconnect your library folder.".into()));
         } else if let Some(ref resolver) = self.resolver {
             resolver.resolve_blocking(track, db)?
-        } else if track.file_path.starts_with("http://") || track.file_path.starts_with("https://")
-        {
-            AudioStreamInput::RemoteUrl(track.file_path.clone())
         } else {
-            return Err(AppError::Source(format!(
-                "No stream resolver available for {} ({})",
-                track.source_kind, track.file_path
-            )));
+            return Err(AppError::Source("No authorized source resolver is configured.".into()));
         };
         if track.id > 0 {
             let _ = db.record_play(track.id);
         }
+        *self.pending_seek.lock().unwrap() = None;
         self.engine.send(AudioCommand::LoadAndPlay {
             input,
             duration_hint_ms: track.duration_ms,
@@ -177,7 +91,15 @@ impl PlaybackController {
         self.engine.send(AudioCommand::Pause)
     }
 
-    pub fn resume(&self) -> AppResult<()> {
+    pub fn resume(&self, db: &Database) -> AppResult<()> {
+        let pending = *self.pending_seek.lock().unwrap();
+        if let Some(position) = pending {
+            if let Some(track) = self.snapshot().current_track {
+                self.start_track(&track, db)?;
+                if position > 0 { self.seek(position)?; }
+                return Ok(());
+            }
+        }
         self.engine.send(AudioCommand::Resume)
     }
 
@@ -186,6 +108,11 @@ impl PlaybackController {
     }
 
     pub fn seek(&self, position_ms: u64) -> AppResult<()> {
+        let mut pending = self.pending_seek.lock().unwrap();
+        if pending.is_some() {
+            *pending = Some(position_ms);
+            return Ok(());
+        }
         self.engine.send(AudioCommand::Seek(position_ms))
     }
 
@@ -243,9 +170,9 @@ impl PlaybackController {
             }
         };
 
-        *self.queue_index.lock().unwrap() = Some(next_idx);
         let track = queue[next_idx].clone();
         self.start_track(&track, db)?;
+        *self.queue_index.lock().unwrap() = Some(next_idx);
         Ok(Some(track))
     }
 
@@ -260,9 +187,9 @@ impl PlaybackController {
         } else {
             current - 1
         };
-        *self.queue_index.lock().unwrap() = Some(prev_idx);
         let track = queue[prev_idx].clone();
         self.start_track(&track, db)?;
+        *self.queue_index.lock().unwrap() = Some(prev_idx);
         Ok(Some(track))
     }
 
@@ -286,21 +213,19 @@ impl PlaybackController {
         let queue = self.queue.lock().unwrap().clone();
         let queue_index = *self.queue_index.lock().unwrap();
         let current_track = queue_index.and_then(|i| queue.get(i).cloned());
-        let status = self.engine.metrics.get_status();
-
+        let restored = *self.pending_seek.lock().unwrap();
+        let metrics = &self.engine.metrics;
+        let status = if restored.is_some() { crate::models::PlaybackStatus::Paused } else { metrics.get_status() };
+        let duration_ms = if restored.is_some() {
+            current_track.as_ref().map_or(0, |t| t.duration_ms)
+        } else {
+            metrics.duration_ms.load(std::sync::atomic::Ordering::Relaxed)
+        };
         PlaybackStateSnapshot {
             status,
             current_track,
-            position_ms: self
-                .engine
-                .metrics
-                .position_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
-            duration_ms: self
-                .engine
-                .metrics
-                .duration_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
+            position_ms: restored.unwrap_or_else(|| metrics.position_ms.load(std::sync::atomic::Ordering::Relaxed)),
+            duration_ms,
             volume: self.engine.metrics.volume(),
             muted: self
                 .engine

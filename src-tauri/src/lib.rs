@@ -1,5 +1,7 @@
 pub mod audio;
+mod catalogue;
 pub mod commands;
+mod youtube;
 pub mod db;
 pub mod error;
 pub mod indexer;
@@ -8,6 +10,7 @@ pub mod metadata;
 pub mod models;
 pub mod os_integration;
 pub mod playback;
+pub mod recording_matcher;
 pub mod recommendations;
 pub mod search;
 pub mod sources;
@@ -38,6 +41,12 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .expect("Failed to resolve app_data_dir");
+            #[cfg(debug_assertions)]
+            let app_data = if std::env::var_os("PULSEWAVE_QA_LIBRARY").is_some() {
+                std::env::temp_dir().join(format!("pulsewave-fixtures-{}", std::process::id()))
+            } else {
+                app_data
+            };
             let db_path = app_data.join("pulsewave.db");
             let artwork_dir = app_data.join("artwork");
 
@@ -65,6 +74,7 @@ pub fn run() {
                 wikimedia: Arc::clone(&wikimedia),
             });
             let playback = Arc::new(PlaybackController::with_sources(resolver));
+            playback.restore_queue(&db)?;
 
             if let Ok(folders) = db.list_watched_folders() {
                 spawn_folder_watcher(Arc::clone(&db), artwork_dir.clone(), folders);
@@ -100,6 +110,7 @@ pub fn run() {
             let pb_clone = Arc::clone(&playback);
             let db_clone = Arc::clone(&db);
             let smtc_clone = Arc::clone(&smtc);
+            let mut saved_at = std::time::Instant::now();
             std::thread::Builder::new()
                 .name("pulsewave-tick".into())
                 .spawn(move || loop {
@@ -113,6 +124,10 @@ pub fn run() {
                         let _ = pb_clone.next(&db_clone);
                     }
                     let snap = pb_clone.snapshot();
+                    if saved_at.elapsed().as_secs() >= 5 {
+                        let _ = pb_clone.checkpoint(&db_clone);
+                        saved_at = std::time::Instant::now();
+                    }
                     smtc_clone.update_now_playing(
                         snap.current_track.as_ref(),
                         snap.status,
@@ -153,6 +168,9 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            let _ = state.playback.checkpoint(&state.db);
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -199,6 +217,14 @@ pub fn run() {
             commands::list_tracks,
             commands::search_local_tracks,
             commands::search_unified,
+            catalogue::search_recordings,
+            catalogue::choose_recording,
+            commands::search_youtube,
+            commands::resolve_recording,
+            youtube::youtube_key_status,
+            youtube::save_youtube_key,
+            youtube::validate_youtube_key,
+            youtube::remove_youtube_key,
             commands::list_search_history,
             commands::list_albums,
             commands::list_artists,

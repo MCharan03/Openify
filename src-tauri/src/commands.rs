@@ -68,11 +68,52 @@ pub fn search_local_tracks(
     query: String,
     limit: Option<usize>,
 ) -> AppResult<Vec<Track>> {
-    Ok(intelligent_local_search(
+    state.db.catalogue_recordings(intelligent_local_search(
         &state.db,
         &query,
         limit.unwrap_or(100),
     ))
+}
+
+#[tauri::command]
+pub fn resolve_recording(state: State<'_, AppState>, video: String, title: String, duration_ms: Option<u64>,
+    correction: Option<i64>) -> AppResult<(i64, Option<Track>, bool)> {
+    if video.len() != 11 || !video.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(crate::error::AppError::InvalidInput("Invalid video identity".into()));
+    }
+    let db = &state.db;
+    let usable = |t: &Track| t.source_kind == "local" && db.is_local_path_authorized(&t.file_path)
+        && std::path::Path::new(&t.file_path).is_file();
+    if let Some(id) = correction.filter(|id| *id != 0) {
+        if !db.get_track(id)?.as_ref().is_some_and(usable) {
+            return Err(crate::error::AppError::InvalidInput("Choose an indexed local file.".into()));
+        }
+    }
+    let mut suggested = None;
+    if let Some((artist, song)) = title.split_once(" - ") {
+        let song = song.trim().trim_end_matches(" (Official Audio)").trim_end_matches(" (Official Music Video)");
+        let candidates = db.search_tracks(song, 100)?;
+        let mut matches = candidates.iter().filter(|t| duration_ms.is_some_and(|ms| ms > 0) &&
+            crate::recommendations::is_strict_recording_match(song, artist, duration_ms, &t.title, &t.artist, t.duration_ms)
+            && usable(t));
+        if let Some(first) = matches.next() {
+            if matches.next().is_none() { suggested = Some(first.id); }
+        }
+    }
+    let (id, track, manual) = db.recording_match(&video, correction, suggested)?;
+    Ok((id, match track {
+        Some(track_id) => db.get_track(track_id)?.filter(usable),
+        None => None,
+    }, manual))
+}
+
+#[tauri::command]
+pub async fn search_youtube(query: String) -> Result<serde_json::Value, String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 256 {
+        return Err("Enter a YouTube query of up to 256 characters.".into());
+    }
+    crate::youtube::search(query).await.map_err(String::from)
 }
 
 #[tauri::command]
@@ -95,7 +136,7 @@ pub async fn search_unified(
     }
     let _ = state.db.save_search_history(&trimmed);
 
-    let local_tracks = intelligent_local_search(&state.db, &trimmed, 60);
+    let local_tracks = state.db.catalogue_recordings(intelligent_local_search(&state.db, &trimmed, 60))?;
 
     let mut statuses = vec![ProviderStatus {
         provider: SourceKind::Local,
@@ -360,6 +401,7 @@ pub async fn search_unified(
         }
     }
 
+    crate::search::rank_sources(&trimmed, &mut remote_tracks);
     Ok(UnifiedSearchResults {
         query: trimmed,
         local_tracks,
@@ -451,12 +493,12 @@ pub fn play_queue(
     tracks: Vec<Track>,
     start_index: usize,
 ) -> AppResult<()> {
-    if let Some(t) = tracks.get(start_index) {
-        if t.id > 0 {
-            let _ = state.db.set_setting("last_track_id", &t.id.to_string());
-        }
+    let id = tracks.get(start_index).map(|t| t.id).unwrap_or_default();
+    state.playback.play_queue(tracks, start_index, &state.db)?;
+    if id > 0 {
+        let _ = state.db.set_setting("last_track_id", &id.to_string());
     }
-    state.playback.play_queue(tracks, start_index, &state.db)
+    Ok(())
 }
 
 #[tauri::command]
@@ -466,7 +508,7 @@ pub fn pause_playback(state: State<'_, AppState>) -> AppResult<()> {
 
 #[tauri::command]
 pub fn resume_playback(state: State<'_, AppState>) -> AppResult<()> {
-    state.playback.resume()
+    state.playback.resume(&state.db)
 }
 
 #[tauri::command]

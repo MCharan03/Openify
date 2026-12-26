@@ -1,29 +1,31 @@
-# PulseWave — Independent Ad-Free Desktop Music Player
+# PulseWave
 
-PulseWave is an independent, clean-room desktop music player built with **Tauri v2**, **Rust**, **React 18**, **TypeScript**, **Tailwind CSS**, and **SQLite + FTS5**. It is designed for local audio libraries (`.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`) and authorized open streaming sources (starting with the public Audius v1 API).
+PulseWave is an independent Windows desktop music player built with Tauri v2, Rust, React, TypeScript and SQLite/FTS5. It supports indexed local libraries and several optional remote discovery or personal-server sources. Remote metadata does not imply that a track is authorized or playable; availability depends on the source, the recording and configured access.
 
-> [!NOTE]
-> PulseWave is 100% independent of Spotify: it uses no Spotify proprietary assets, source code, or private APIs, and does not bypass any DRM or subscription restrictions.
+## Current capabilities
 
-## Key Features (Phase 1)
-- **Native Rust Audio Engine**: `symphonia` decoding + `cpal` (WASAPI) output + `ringbuf` lock-free ring buffer on a dedicated non-blocking audio thread.
-- **Local Library & FTS5 Search**: Recursive folder scanning (`walkdir`), ID3/Vorbis/FLAC/MP4 tag & artwork extraction (`lofty`), SHA-256 duplicate detection, and instant SQLite FTS5 search.
-- **Modern Dark UI**: Collapsible sidebar, Home dashboard, Global Search (Local + Audius Public), Library (Tracks/Albums/Artists), Recently Played, Liked Songs, Playlists, Settings, Queue Drawer, and persistent Player Bar.
-- **Unified `MusicSource` Abstraction**: Decouples playback and search from individual providers (`LocalSource`, `AudiusSource`, ready for OpenSubsonic/Jellyfin/Internet Archive in Phase 3).
+- Native playback for indexed local audio, progressive remote streaming and a persistent playback queue.
+- Library scanning and search, playlists, likes, history, lyrics, EQ, radio, recommendations and Windows player integration.
+- Source adapters for Audius, Jamendo (configured client ID), Internet Archive, Wikimedia Commons, Radio Browser, OpenSubsonic/Navidrome and Jellyfin. ListenBrainz and MusicBrainz provide recommendation and metadata features. SoundCloud is not enabled by default.
+- Burgundy Rose Soft Light Dynamic Glass appearance, with light, dark and AMOLED choices.
 
-## Quick Launch Commands
+These adapters have different permissions and capabilities. Radio Browser is live radio, not on-demand music. Personal servers require the owner's server and credentials. Jamendo requires a client ID. Search results can be metadata-only or unavailable. PulseWave does not unlock paid catalogs or bypass provider restrictions.
+
+## Development
+
+Use the locked dependencies already present in the checkout. The following commands do not require installing dependencies when caches are populated:
 
 ```powershell
-# 1. Install frontend dependencies
-npm install
-
-# 2. Run frontend unit tests & production build
 npm test
 npm run build
-
-# 3. Run Rust unit tests (requires Rust MSVC toolchain)
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# 4. Launch Tauri desktop app in development mode
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
 npm run tauri dev
 ```
+
+For project decisions, provider limits, release gates and current verified evidence, see [CODEX_START.md](CODEX_START.md), [PULSEWAVE_DESIGN.md](PULSEWAVE_DESIGN.md), and [docs/PHASE_7_BASELINE.md](docs/PHASE_7_BASELINE.md).
+## YouTube key on Windows
+
+Open Settings → Services → YouTube Data API → Add key. Enter the YouTube Data API v3 key in the Windows password field. Each save or validation makes one search request to Google. A failed check preserves the previous credential. Replace key opens a fresh prompt. Remove key requires confirmation.
+
+PulseWave reads the current Windows user's generic credential `PulseWave/YouTube/DataAPI/v1` on this computer first. Other processes running as that user may also access generic credentials. When the entry is absent, Rust checks `YouTube_Data_API_key` then `PULSEWAVE_YOUTUBE_API_KEY`. Removal affects only the saved Windows entry. Keep environment values outside source files, frontend configuration and build scripts.

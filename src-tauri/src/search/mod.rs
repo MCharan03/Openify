@@ -1,5 +1,36 @@
 use crate::db::Database;
 use crate::models::Track;
+use crate::models::{RemoteTrackResult, SourceKind};
+
+fn words(value: &str) -> String {
+    value.to_lowercase().split(|c: char| !c.is_alphanumeric() && !matches!(c as u32, 0x0900..=0x0dff))
+        .filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+// Keep alternate providers separate. A matching label is not a recording identifier.
+pub fn rank_sources(query: &str, results: &mut Vec<RemoteTrackResult>) {
+    let needle = words(query);
+    let mut seen = std::collections::HashSet::new();
+    results.sort_by_cached_key(|r| {
+        let title = words(&r.title);
+        let artist = words(&r.artist);
+        let both = format!("{artist} {title}");
+        let relevance = if title == needle || both == needle || format!("{title} {artist}") == needle {
+            0
+        } else if artist == needle || title.starts_with(&needle) {
+            1
+        } else if needle.split_whitespace().all(|word| both.contains(word)) {
+            2
+        } else {
+            3
+        };
+        (r.source_kind == SourceKind::RadioBrowser, !r.is_streamable, relevance)
+    });
+    results.retain(|r| {
+        let id = r.external_id.trim();
+        !id.is_empty() && seen.insert((r.source_kind.as_str(), id.to_owned()))
+    });
+}
 
 /// Computes bounded Levenshtein edit distance for fuzzy typo tolerance.
 pub fn levenshtein(a: &str, b: &str) -> usize {
@@ -133,6 +164,7 @@ mod tests {
                 bitrate: Some(320),
                 codec: Some("FLAC".into()),
                 artwork_path: None,
+                isrc: None,
                 file_hash: (*h).into(),
             };
             db.upsert_local_track(&format!("C:\\m\\{i}.flac"), &m, 100)

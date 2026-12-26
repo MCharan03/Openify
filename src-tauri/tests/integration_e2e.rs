@@ -72,10 +72,23 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
     assert_eq!(db_reopened.list_playlist_tracks(pl.id).unwrap().len(), 1);
 
     // Native playback controller: play, pause, resume, seek, volume, next, prev, shuffle, repeat, stop
-    let tracks = db_reopened.list_tracks(50, 0).unwrap();
+    let mut tracks = db_reopened.list_tracks(50, 0).unwrap();
+    let identity = "qa_local_01";
+    let (recording, candidate, _) = db_reopened.recording_match(identity, None, Some(tracks[0].id)).unwrap();
+    assert_eq!(candidate, Some(tracks[0].id));
+    let corrected = db_reopened.recording_match(identity, Some(tracks[1].id), None).unwrap().0;
+    assert_ne!(corrected, recording);
+    assert_eq!(db_reopened.recording_match("qa_local_02", None, Some(tracks[1].id)).unwrap().0, corrected);
+    {
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(reopened.recording_match(identity, None, Some(tracks[0].id)).unwrap(),
+            (corrected, Some(tracks[1].id), true));
+        assert_eq!(reopened.recording_match(identity, Some(0), None).unwrap().1, None);
+    }
+    tracks.push(tracks[0].clone());
     let pb = PlaybackController::new();
     let p0 = Instant::now();
-    pb.play_queue(tracks.clone(), 0, &db_reopened).unwrap();
+    pb.play_queue(tracks.clone(), 2, &db_reopened).unwrap();
 
     let mut snap = pb.snapshot();
     for _ in 0..40 {
@@ -85,18 +98,45 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
         std::thread::sleep(Duration::from_millis(25));
         snap = pb.snapshot();
     }
-    assert_eq!(snap.status, PlaybackStatus::Playing, "last_error={:?}", snap.last_error);
+    assert_eq!(
+        snap.status,
+        PlaybackStatus::Playing,
+        "last_error={:?}",
+        snap.last_error
+    );
     let playback_latency = p0.elapsed();
     println!("Local WAV playback startup latency: {:?}", playback_latency);
     assert!(playback_latency < Duration::from_secs(2));
+
+    let mut invalid = tracks[0].clone();
+    invalid.file_path = dir.path().join("unindexed.wav").to_string_lossy().into_owned();
+    assert!(pb.play_queue(vec![invalid], 0, &db_reopened).is_err());
+    let preserved = pb.snapshot();
+    assert_eq!(preserved.queue.len(), tracks.len());
+    assert_eq!(preserved.current_track.unwrap().id, tracks[0].id);
 
     pb.seek(200).unwrap();
     std::thread::sleep(Duration::from_millis(60));
     pb.pause().unwrap();
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(pb.snapshot().status, PlaybackStatus::Paused);
+    pb.toggle_shuffle();
+    pb.checkpoint(&db_reopened).unwrap();
+    let recovered = PlaybackController::new();
+    let fresh_db = Database::open(&db_path).unwrap();
+    recovered.restore_queue(&fresh_db).unwrap();
+    let saved = recovered.snapshot();
+    assert_eq!(saved.queue_index, Some(2));
+    assert_eq!(saved.queue.len(), 3);
+    assert_eq!(saved.queue[0].id, saved.queue[2].id);
+    assert!(saved.shuffle);
+    assert_eq!(saved.position_ms, pb.snapshot().position_ms);
+    assert_eq!(saved.status, PlaybackStatus::Paused);
+    recovered.resume(&fresh_db).unwrap();
+    recovered.stop().unwrap();
+    pb.toggle_shuffle();
 
-    pb.resume().unwrap();
+    pb.resume(&db_reopened).unwrap();
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(pb.snapshot().status, PlaybackStatus::Playing);
 
@@ -116,21 +156,9 @@ fn m1_4_end_to_end_scan_search_playback_and_cleanup() {
 }
 
 #[tokio::test]
-async fn m6_offline_invalid_remote_track_error_handling() {
+async fn m6_empty_remote_identity_is_rejected_without_network() {
     let audius = AudiusSource::new("PulseWavePlayer").unwrap();
-    let bad_stream = audius
-        .resolve_stream("nonexistent_track_id_00000")
-        .await
-        .unwrap();
-    let engine = AudioEngine::new();
-    engine
-        .send(AudioCommand::LoadAndPlay {
-            input: bad_stream,
-            duration_hint_ms: 0,
-        })
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(engine.metrics.get_status(), PlaybackStatus::Stopped);
+    assert!(audius.resolve_stream(" ").await.is_err());
 }
 
 #[tokio::test]
@@ -185,29 +213,28 @@ fn m3_5_progressive_http_stream_over_local_http_server() {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
 
-    let mp3_path = std::env::temp_dir().join("pulsewave_audius_test.mp3");
-    if !mp3_path.exists() {
-        return;
-    }
-    let mp3_bytes = std::fs::read(&mp3_path).unwrap();
-    let total_len = mp3_bytes.len();
+    let temp = tempdir().unwrap();
+    let wav_path = temp.path().join("generated_signal.wav");
+    write_wav_fixture(&wav_path, 1500, 440.0);
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    let total_len = wav_bytes.len();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
 
-    std::thread::spawn(move || {
+    let server = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
             let mut req_buf = [0u8; 1024];
             let _ = sock.read(&mut req_buf);
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n"
             );
             let _ = sock.write_all(hdr.as_bytes());
-            let _ = sock.write_all(&mp3_bytes);
+            let _ = sock.write_all(&wav_bytes);
         }
     });
 
     std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
-    let url = format!("http://{addr}/stream.mp3");
+    let url = format!("http://{addr}/stream.wav");
     let buffering = Arc::new(AtomicBool::new(false));
     let buffered = Arc::new(AtomicU64::new(0));
     let t0 = Instant::now();
@@ -222,4 +249,5 @@ fn m3_5_progressive_http_stream_over_local_http_server() {
     let mut head = [0u8; 4096];
     let n = stream.read(&mut head).unwrap();
     assert!(n > 0);
+    server.join().unwrap();
 }

@@ -23,6 +23,7 @@ pub struct ExtractedMetadata {
     pub bitrate: Option<u32>,
     pub codec: Option<String>,
     pub artwork_path: Option<String>,
+    pub isrc: Option<String>,
     pub file_hash: String,
 }
 
@@ -144,6 +145,7 @@ pub fn extract_metadata(path: &Path, artwork_dir: &Path) -> AppResult<ExtractedM
         bitrate,
         codec,
         artwork_path,
+        isrc: tag.and_then(|t| t.get_string(&lofty::tag::ItemKey::Isrc)).map(str::to_owned),
         file_hash,
     })
 }

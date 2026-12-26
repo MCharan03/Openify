@@ -13,15 +13,15 @@ export interface DynamicPalette {
 }
 
 export const DEFAULT_SOFT_LIGHT_PALETTE: DynamicPalette = {
-  primaryAccent: '#6B5CE7',
-  secondaryAccent: '#4C8CE6',
-  ambient1: '#DCD2F3', // Lavender
-  ambient2: '#DCEAF7', // Ice Blue
-  ambient3: '#F5D5CB', // Soft Peach
+  primaryAccent: '#702B40',
+  secondaryAccent: '#A64C61',
+  ambient1: '#F1DDE0',
+  ambient2: '#F8E9EC',
+  ambient3: '#EACBD1',
   glassTint: 'rgba(255, 255, 255, 0.72)',
-  progressColor: '#6B5CE7',
-  activeNav: 'rgba(220, 210, 243, 0.55)',
-  buttonHighlight: 'rgba(107, 92, 231, 0.14)',
+  progressColor: '#702B40',
+  activeNav: 'rgba(210, 139, 150, 0.24)',
+  buttonHighlight: 'rgba(112, 43, 64, 0.14)',
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -34,33 +34,31 @@ function rgbToHex(r: number, g: number, b: number): string {
 }
 
 /**
- * Mixes a sampled color toward pearl white for soft pastel ambient diffusion
- * while creating a deeper, WCAG-accessible accent for text/buttons against #F7F7FB.
+ * Samples artwork for subdued ambient tinting. Brand controls remain Burgundy Rose
+ * so changing albums never changes the visual identity or text contrast.
  */
 function buildPaletteFromRgb(r: number, g: number, b: number, r2: number, g2: number, b2: number): DynamicPalette {
-  // Deepen primary accent so it has strong contrast on Pearl/White glass
-  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-  const darken = lum > 0.45 ? 0.52 : 0.85;
-  const pr = clamp(r * darken, 32, 165);
-  const pg = clamp(g * darken, 28, 155);
-  const pb = clamp(b * darken, 48, 210);
-
-  // Soft pastel ambient colors (mixed 72% toward pearl #F7F7FB)
-  const mixPearl = (c: number, target: number, w = 0.72) => c * (1 - w) + target * w;
+  // Mix artwork colors strongly toward Rose Pearl and clamp the secondary tint.
+  const mixPearl = (c: number, target: number, w = 0.82) => c * (1 - w) + target * w;
   const amb1 = rgbToHex(mixPearl(r, 247), mixPearl(g, 247), mixPearl(b, 251));
-  const amb2 = rgbToHex(mixPearl(r2, 236), mixPearl(g2, 242), mixPearl(b2, 251));
-  const amb3 = rgbToHex(mixPearl((r + r2) / 2, 248, 0.78), mixPearl((g + g2) / 2, 224, 0.78), mixPearl((b + b2) / 2, 218, 0.78));
+  const amb2 = rgbToHex(mixPearl(r2, 248), mixPearl(g2, 233), mixPearl(b2, 237));
+  const amb3 = rgbToHex(mixPearl((r + r2) / 2, 234), mixPearl((g + g2) / 2, 203), mixPearl((b + b2) / 2, 210));
+  const secondary = rgbToHex(
+    clamp(166 * 0.72 + r2 * 0.28, 120, 190),
+    clamp(76 * 0.72 + g2 * 0.28, 58, 125),
+    clamp(97 * 0.72 + b2 * 0.28, 72, 145),
+  );
 
   return {
-    primaryAccent: rgbToHex(pr, pg, pb),
-    secondaryAccent: rgbToHex(clamp(r2 * 0.65, 36, 175), clamp(g2 * 0.65, 36, 175), clamp(b2 * 0.65, 48, 220)),
+    primaryAccent: '#702B40',
+    secondaryAccent: secondary,
     ambient1: amb1,
     ambient2: amb2,
     ambient3: amb3,
-    glassTint: `rgba(${Math.round(mixPearl(r, 255, 0.9))}, ${Math.round(mixPearl(g, 255, 0.9))}, ${Math.round(mixPearl(b, 255, 0.9))}, 0.74)`,
-    progressColor: rgbToHex(pr, pg, pb),
-    activeNav: `rgba(${Math.round(mixPearl(r, 235, 0.55))}, ${Math.round(mixPearl(g, 230, 0.55))}, ${Math.round(mixPearl(b, 250, 0.55))}, 0.62)`,
-    buttonHighlight: `rgba(${Math.round(pr)}, ${Math.round(pg)}, ${Math.round(pb)}, 0.14)`,
+    glassTint: `rgba(${Math.round(mixPearl(r, 255, 0.94))}, ${Math.round(mixPearl(g, 255, 0.94))}, ${Math.round(mixPearl(b, 255, 0.94))}, 0.76)`,
+    progressColor: '#702B40',
+    activeNav: 'rgba(210, 139, 150, 0.24)',
+    buttonHighlight: 'rgba(112, 43, 64, 0.14)',
   };
 }
 
@@ -170,15 +168,15 @@ class DynamicThemeEngineClass {
     const blurPx = lowPerf ? 0 : Math.round(clamp(prefs.glassIntensity, 0, 1) * maxBlur);
     const alpha = clamp(prefs.transparency, 0.45, 0.96);
 
-    root.style.setProperty('--pw-accent', isDark ? '#9A8CFF' : active.primaryAccent);
-    root.style.setProperty('--pw-accent-secondary', isDark ? '#6FB3FF' : active.secondaryAccent);
+    root.style.setProperty('--pw-accent', isDark ? '#D28B96' : '#702B40');
+    root.style.setProperty('--pw-accent-secondary', isDark ? '#A64C61' : active.secondaryAccent);
+    root.style.setProperty('--pw-on-accent', isDark ? '#1D1015' : '#FFFFFF');
     if (isDark) {
-      // Keep nocturnal ambient tones subtle so dark/amoled themes never show bright white blobs
-      root.style.setProperty('--pw-ambient-1', theme === 'amoled' ? '#151226' : '#25203E');
-      root.style.setProperty('--pw-ambient-2', theme === 'amoled' ? '#0C1626' : '#18263B');
-      root.style.setProperty('--pw-ambient-3', theme === 'amoled' ? '#1B1018' : '#2D1E27');
-      root.style.setProperty('--pw-nav-active', 'rgba(154, 140, 255, 0.22)');
-      root.style.setProperty('--pw-button-highlight', 'rgba(154, 140, 255, 0.18)');
+      root.style.setProperty('--pw-ambient-1', theme === 'amoled' ? '#211017' : '#421B29');
+      root.style.setProperty('--pw-ambient-2', theme === 'amoled' ? '#120A0E' : '#321923');
+      root.style.setProperty('--pw-ambient-3', theme === 'amoled' ? '#2E1420' : '#542637');
+      root.style.setProperty('--pw-nav-active', 'rgba(210, 139, 150, 0.18)');
+      root.style.setProperty('--pw-button-highlight', 'rgba(210, 139, 150, 0.18)');
     } else {
       root.style.setProperty('--pw-ambient-1', active.ambient1);
       root.style.setProperty('--pw-ambient-2', active.ambient2);
@@ -186,7 +184,7 @@ class DynamicThemeEngineClass {
       root.style.setProperty('--pw-nav-active', active.activeNav);
       root.style.setProperty('--pw-button-highlight', active.buttonHighlight);
     }
-    root.style.setProperty('--pw-progress-fill', isDark ? '#9A8CFF' : active.progressColor);
+    root.style.setProperty('--pw-progress-fill', isDark ? '#D28B96' : '#702B40');
     root.style.setProperty('--pw-glass-blur', `${blurPx}px`);
     root.style.setProperty('--pw-glass-alpha', `${alpha}`);
 
@@ -211,7 +209,7 @@ class DynamicThemeEngineClass {
     const palette = prefs.dynamicColors
       ? await this.extractPalette(artworkSrc)
       : DEFAULT_SOFT_LIGHT_PALETTE;
-    this.applyAppearance(palette, prefs);
+    if (this.currentKey === key) this.applyAppearance(palette, prefs);
     return palette;
   }
 

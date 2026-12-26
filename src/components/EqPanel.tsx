@@ -116,7 +116,7 @@ export function EqPanel({
                   className="pw-focus-ring px-2 py-1.5 rounded-xl text-[11px] font-medium cursor-pointer transition-all"
                   style={{
                     background: active ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
-                    color: active ? '#ffffff' : 'var(--pw-text-secondary)',
+                    color: active ? 'var(--pw-on-accent)' : 'var(--pw-text-secondary)',
                   }}
                 >
                   {p}

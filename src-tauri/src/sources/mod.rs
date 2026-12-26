@@ -161,6 +161,9 @@ impl AudiusSource {
             is_streamable: true,
             availability: Some("full_track".into()),
             is_exact_recording: false,
+            playback_kind: Some("on_demand".into()),
+            rights_basis: None,
+            provenance_url: None,
         })
     }
 
@@ -458,12 +461,71 @@ struct IaDoc {
 #[derive(Debug, Deserialize)]
 struct IaMetadataResponse {
     files: Option<Vec<IaFile>>,
+    metadata: Option<IaItemMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IaItemMetadata {
+    licenseurl: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct IaFile {
     name: String,
     length: Option<String>,
+}
+
+fn has_supported_open_license(value: &str) -> bool {
+    let license = value.trim().to_ascii_lowercase();
+    license.contains("creativecommons.org/publicdomain/zero")
+        || license.contains("creativecommons.org/licenses/by/")
+        || license.contains("creativecommons.org/licenses/by-sa/")
+        || license.contains("creativecommons.org/publicdomain/mark/")
+        || license.contains("creativecommons.org/licenses/publicdomain/")
+}
+
+fn supported_wikimedia_license(value: Option<&str>) -> Option<String> {
+    let license = value?.trim();
+    let normalized = license.to_ascii_lowercase();
+    let normalized_tokens = normalized.replace('-', " ");
+    let tokens: Vec<_> = normalized_tokens.split_whitespace().collect();
+    let cc_license = tokens.first() == Some(&"cc")
+        && tokens.get(1) == Some(&"by")
+        && (tokens
+            .get(2)
+            .is_some_and(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            || (tokens.get(2) == Some(&"sa")
+                && tokens
+                    .get(3)
+                    .is_some_and(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))));
+    let allowed = normalized.starts_with("cc0") || normalized == "public domain" || cc_license;
+    allowed.then(|| license.to_string())
+}
+
+fn supported_jamendo_license(value: Option<&str>) -> Option<&str> {
+    let license = value?;
+    let url = reqwest::Url::parse(license).ok()?;
+    if !matches!(url.scheme(), "https" | "http") || url.host_str() != Some("creativecommons.org")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+        || url.query().is_some() || url.fragment().is_some() { return None; }
+    let parts = url.path().trim_matches('/').split('/').collect::<Vec<_>>();
+    match parts.as_slice() {
+        ["licenses", "by" | "by-sa" | "by-nd" | "by-nc" | "by-nc-nd" | "by-nc-sa",
+            "1.0" | "2.0" | "2.5" | "3.0" | "4.0"] | ["publicdomain", "zero", "1.0"] => Some(license),
+        _ => None,
+    }
+}
+
+// Jamendo tracks.audio is the playback field. Download permission applies to audiodownload only.
+fn jamendo_stream(track: &JamendoTrackDto) -> Option<(&str, &str)> {
+    let stream = track.audio.as_deref()?;
+    let url = reqwest::Url::parse(stream).ok()?;
+    if url.scheme() != "https" || !url.host_str()?.ends_with(".jamendo.com")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+        || url.path().contains("download") || !matches!(track.duration, Some(1..)) {
+        return None;
+    }
+    Some((stream, supported_jamendo_license(track.license_ccurl.as_deref())?))
 }
 
 impl InternetArchiveSource {
@@ -527,6 +589,11 @@ impl MusicSource for InternetArchiveSource {
             .response
             .docs
             .into_iter()
+            .filter(|d| {
+                d.licenseurl
+                    .as_deref()
+                    .is_some_and(has_supported_open_license)
+            })
             .map(|d| {
                 let artist = match d.creator {
                     Some(serde_json::Value::String(s)) => s,
@@ -537,20 +604,7 @@ impl MusicSource for InternetArchiveSource {
                         .to_string(),
                     _ => "Internet Archive".to_string(),
                 };
-                let license_genre = d
-                    .licenseurl
-                    .as_deref()
-                    .filter(|u| !u.is_empty())
-                    .map(|u| {
-                        if u.contains("creativecommons") {
-                            "Creative Commons".to_string()
-                        } else if u.contains("publicdomain") {
-                            "Public Domain".to_string()
-                        } else {
-                            "Archive Audio".to_string()
-                        }
-                    })
-                    .or_else(|| Some("Archive Audio".into()));
+                let license_genre = d.licenseurl.as_ref().map(|u| format!("Rights: {u}"));
                 RemoteTrackResult {
                     source_kind: SourceKind::InternetArchive,
                     external_id: d.identifier.clone(),
@@ -562,8 +616,11 @@ impl MusicSource for InternetArchiveSource {
                     stream_url: format!("ia://{}", d.identifier),
                     genre: license_genre,
                     is_streamable: true,
-                    availability: Some("full_track".into()),
+                    availability: Some("rights_verified_full_track".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: d.licenseurl.clone(),
+                    provenance_url: Some(format!("https://archive.org/details/{}", d.identifier)),
                 }
             })
             .collect())
@@ -581,20 +638,44 @@ impl MusicSource for InternetArchiveSource {
             .await
             .map_err(|e| AppError::Source(format!("Invalid IA metadata JSON: {e}")))?;
 
+        let license = meta
+            .metadata
+            .as_ref()
+            .and_then(|m| m.licenseurl.as_deref())
+            .filter(|value| has_supported_open_license(value))
+            .ok_or_else(|| {
+                AppError::Source("Internet Archive item has no supported open audio license".into())
+            })?;
+
         let file = meta
             .files
             .unwrap_or_default()
             .into_iter()
+            .filter(|f| {
+                f.length
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    > 0
+            })
             .find(|f| {
                 let n = f.name.to_ascii_lowercase();
-                n.ends_with(".mp3") || n.ends_with(".flac") || n.ends_with(".ogg")
+                !n.contains("/")
+                    && !n.contains('\\')
+                    && (n.ends_with(".mp3") || n.ends_with(".flac") || n.ends_with(".ogg"))
             })
             .ok_or_else(|| AppError::NotFound("No playable audio file in IA item".into()))?;
 
-        let _ = file.length;
+        let encoded_name = file
+            .name
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F");
+        let _rights_basis = license;
         Ok(AudioStreamInput::RemoteUrl(format!(
             "https://archive.org/download/{external_id}/{}",
-            file.name
+            encoded_name
         )))
     }
 }
@@ -703,7 +784,9 @@ impl MusicSource for OpenSubsonicSource {
             .await
             .map_err(|e| AppError::Source(format!("Invalid OpenSubsonic JSON: {e}")))?;
         if env.subsonic_response.status != "ok" {
-            return Err(AppError::Source("OpenSubsonic returned non-ok status".into()));
+            return Err(AppError::Source(
+                "OpenSubsonic returned non-ok status".into(),
+            ));
         }
         let songs = env
             .subsonic_response
@@ -736,6 +819,9 @@ impl MusicSource for OpenSubsonicSource {
                     is_streamable: true,
                     availability: Some("full_track".into()),
                     is_exact_recording: true,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: Some("owner_configured_library".into()),
+                    provenance_url: Some(self.base_url.clone()),
                 }
             })
             .collect())
@@ -867,6 +953,9 @@ impl MusicSource for JellyfinSource {
                     is_streamable: true,
                     availability: Some("full_track".into()),
                     is_exact_recording: true,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: Some("owner_configured_library".into()),
+                    provenance_url: Some(self.base_url.clone()),
                 }
             })
             .collect())
@@ -974,6 +1063,9 @@ impl RadioBrowserSource {
                     is_streamable: true,
                     availability: Some("live_radio".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("live_radio".into()),
+                    rights_basis: None,
+                    provenance_url: None,
                 }
             })
             .collect())
@@ -1047,6 +1139,9 @@ impl MusicSource for RadioBrowserSource {
                     is_streamable: true,
                     availability: Some("live_radio".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("live_radio".into()),
+                    rights_basis: None,
+                    provenance_url: None,
                 }
             })
             .collect())
@@ -1080,7 +1175,7 @@ struct JamendoTrackDto {
     album_name: Option<String>,
     album_image: Option<String>,
     audio: Option<String>,
-    audiodownload_allowed: Option<bool>,
+    license_ccurl: Option<String>,
 }
 
 impl JamendoSource {
@@ -1117,7 +1212,7 @@ impl JamendoSource {
             ])
             .send()
             .await
-            .map_err(|e| AppError::Source(format!("Jamendo search failed: {e}")))?;
+            .map_err(|_| AppError::Source("Jamendo search failed.".into()))?;
         if !resp.status().is_success() {
             return Err(AppError::Source(format!("Jamendo HTTP {}", resp.status())));
         }
@@ -1129,24 +1224,25 @@ impl JamendoSource {
             .results
             .into_iter()
             .filter_map(|t| {
-                let stream = t.audio?;
-                if stream.is_empty() {
-                    return None;
-                }
-                let _ = t.audiodownload_allowed;
+                let (_, license) = jamendo_stream(&t)?;
+                let license = license.to_owned();
+                let stream = format!("jamendo://{}", t.id);
                 Some(RemoteTrackResult {
                     source_kind: SourceKind::Jamendo,
-                    external_id: t.id,
+                    external_id: t.id.clone(),
                     title: t.name,
                     artist: t.artist_name.unwrap_or_else(|| "Jamendo Artist".into()),
                     album: t.album_name,
                     duration_ms: t.duration.unwrap_or(0) * 1000,
                     artwork_url: t.album_image.filter(|u| u.starts_with("http")),
                     stream_url: stream,
-                    genre: Some("Creative Commons".into()),
+                    genre: None,
                     is_streamable: true,
-                    availability: Some("full_track".into()),
+                    availability: Some("provider_stream".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: Some(license),
+                    provenance_url: Some(format!("https://www.jamendo.com/track/{}", t.id)),
                 })
             })
             .collect())
@@ -1174,19 +1270,16 @@ impl JamendoSource {
             ])
             .send()
             .await
-            .map_err(|e| AppError::Source(format!("Jamendo resolve failed: {e}")))?;
+            .map_err(|_| AppError::Source("Jamendo stream lookup failed.".into()))?;
         let parsed: JamendoTracksResponse = resp
             .json()
             .await
             .map_err(|e| AppError::Source(format!("Invalid Jamendo JSON: {e}")))?;
-        let url = parsed
-            .results
-            .into_iter()
-            .next()
-            .and_then(|t| t.audio)
-            .filter(|u| u.starts_with("http"))
-            .ok_or_else(|| AppError::NotFound("Jamendo stream URL unavailable".into()))?;
-        Ok(AudioStreamInput::RemoteUrl(url))
+        let row = parsed.results.iter().find(|t| t.id == track_id)
+            .ok_or_else(|| AppError::NotFound("Jamendo recording unavailable".into()))?;
+        let (url, _) = jamendo_stream(row)
+            .ok_or_else(|| AppError::Source("Jamendo stream or licence no longer available.".into()))?;
+        Ok(AudioStreamInput::RemoteUrl(url.to_owned()))
     }
 }
 
@@ -1292,15 +1385,19 @@ impl MusicSource for WikimediaCommonsSource {
                 let info = p.imageinfo?.into_iter().next()?;
                 let url = info.url?;
                 let mime = info.mime.as_deref().unwrap_or("");
-                if !mime.starts_with("audio/") && !url.ends_with(".ogg") && !url.ends_with(".flac") && !url.ends_with(".mp3") {
+                if !mime.starts_with("audio/")
+                    && !url.ends_with(".ogg")
+                    && !url.ends_with(".flac")
+                    && !url.ends_with(".mp3")
+                {
                     return None;
                 }
                 let license = info
                     .extmetadata
                     .as_ref()
                     .and_then(|m| m.license_short_name.as_ref())
-                    .and_then(|v| v.value.clone())
-                    .unwrap_or_else(|| "Open License".into());
+                    .and_then(|v| v.value.as_deref())
+                    .and_then(|v| supported_wikimedia_license(Some(v)))?;
                 let raw_artist = info
                     .extmetadata
                     .as_ref()
@@ -1319,7 +1416,7 @@ impl MusicSource for WikimediaCommonsSource {
                     .unwrap_or(&p.title)
                     .rsplit_once('.')
                     .map(|(stem, _)| stem.replace('_', " "))
-                    .unwrap_or(p.title);
+                    .unwrap_or_else(|| p.title.clone());
                 Some(RemoteTrackResult {
                     source_kind: SourceKind::WikimediaCommons,
                     external_id: url.clone(),
@@ -1333,10 +1430,13 @@ impl MusicSource for WikimediaCommonsSource {
                     duration_ms: (info.duration.unwrap_or(0.0) * 1000.0) as u64,
                     artwork_url: None,
                     stream_url: url,
-                    genre: Some(license),
+                    genre: Some(license.clone()),
                     is_streamable: true,
-                    availability: Some("full_track".into()),
+                    availability: Some("rights_verified_full_track".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: Some(license.clone()),
+                    provenance_url: Some(format!("https://commons.wikimedia.org/wiki/{}", p.title.replace(' ', "_"))),
                 })
             })
             .collect())
@@ -1378,7 +1478,9 @@ impl SoundCloudSource {
             .timeout(Duration::from_secs(12))
             .user_agent("PulseWave/2.0.0-alpha.1")
             .build()
-            .map_err(|e| AppError::Source(format!("Failed to build SoundCloud HTTP client: {e}")))?;
+            .map_err(|e| {
+                AppError::Source(format!("Failed to build SoundCloud HTTP client: {e}"))
+            })?;
         Ok(Self { client })
     }
 
@@ -1441,6 +1543,9 @@ impl SoundCloudSource {
                     is_streamable: true,
                     availability: Some("full_track".into()),
                     is_exact_recording: false,
+                    playback_kind: Some("on_demand".into()),
+                    rights_basis: None,
+                    provenance_url: None,
                 })
             })
             .collect())
@@ -1612,10 +1717,55 @@ mod tests {
         assert!(!lb.native_dsp_compatible);
     }
 
+    #[test]
+    fn unknown_and_restrictive_rights_are_not_marked_open() {
+        assert!(has_supported_open_license(
+            "https://creativecommons.org/licenses/by-sa/4.0/"
+        ));
+        assert!(!has_supported_open_license(""));
+        assert!(!has_supported_open_license("unknown"));
+        assert_eq!(supported_wikimedia_license(None), None);
+        assert_eq!(
+            supported_wikimedia_license(Some("All rights reserved")),
+            None
+        );
+        assert_eq!(supported_wikimedia_license(Some("CC BY-NC 4.0")), None);
+        assert_eq!(
+            supported_wikimedia_license(Some("CC BY-SA 4.0")),
+            Some("CC BY-SA 4.0".to_string())
+        );
+    }
+
+    #[test]
+    fn jamendo_license_metadata_must_be_a_canonical_creative_commons_url() {
+        let license = "https://creativecommons.org/licenses/by/4.0/";
+        assert_eq!(supported_jamendo_license(Some(license)), Some(license));
+        assert_eq!(supported_jamendo_license(None), None);
+        assert_eq!(supported_jamendo_license(Some("unknown")), None);
+        assert_eq!(supported_jamendo_license(Some("https://creativecommons.org.evil/licenses/by/4.0/")), None);
+        for permission in [Some(false), Some(true), None] {
+            let mut track: JamendoTrackDto = serde_json::from_value(serde_json::json!({
+                "id":"5","name":"Fixture","duration":123,"license_ccurl":license,
+                "audio":"https://prod-1.storage.jamendo.com/?trackid=5&format=mp32",
+                "audiodownload_allowed":permission
+            })).unwrap();
+            assert!(jamendo_stream(&track).is_some());
+            track.audio = Some("https://prod-1.storage.jamendo.com/download/track/5/mp32".into());
+            assert!(jamendo_stream(&track).is_none());
+            track.audio = Some("https://jamendo.com.example.org/stream".into());
+            assert!(jamendo_stream(&track).is_none());
+            track.audio = None;
+            assert!(jamendo_stream(&track).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn jamendo_and_soundcloud_require_non_empty_client_id() {
         let jam = JamendoSource::new().unwrap();
-        assert!(jam.search_with_client_id("ambient", "   ", 5).await.is_err());
+        assert!(jam
+            .search_with_client_id("ambient", "   ", 5)
+            .await
+            .is_err());
 
         let sc = SoundCloudSource::new().unwrap();
         assert!(sc.search_with_client_id("synthwave", "", 5).await.is_err());

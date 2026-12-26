@@ -121,6 +121,9 @@ export interface RemoteTrackResult {
   isStreamable: boolean;
   availability?: string | null;
   isExactRecording?: boolean;
+  playbackKind?: string | null;
+  rightsBasis?: string | null;
+  provenanceUrl?: string | null;
 }
 
 export interface ProviderCapability {

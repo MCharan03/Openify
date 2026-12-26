@@ -36,7 +36,7 @@ impl SmtcBridge {
             let db_ref = Arc::clone(&db);
             let _ = ctrl.attach(move |event: MediaControlEvent| match event {
                 MediaControlEvent::Play => {
-                    let _ = pb.resume();
+                    let _ = pb.resume(&db_ref);
                 }
                 MediaControlEvent::Pause => {
                     let _ = pb.pause();
@@ -45,7 +45,7 @@ impl SmtcBridge {
                     if pb.snapshot().status == PlaybackStatus::Playing {
                         let _ = pb.pause();
                     } else {
-                        let _ = pb.resume();
+                        let _ = pb.resume(&db_ref);
                     }
                 }
                 MediaControlEvent::Next => {

@@ -20,76 +20,8 @@ pub struct RecommendationSources<'a> {
     pub jamendo: Option<&'a JamendoSource>,
 }
 
-fn normalize_text(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+pub use crate::recording_matcher::is_strict_recording_match;
 
-const VARIANT_MARKERS: &[&str] = &[
-    "remix",
-    "cover",
-    "karaoke",
-    "tribute",
-    "sped up",
-    "slowed",
-    "reverb",
-    "8d",
-    "16d",
-    "32d",
-    "mashup",
-    "bootleg",
-    "flip",
-    "instrumental",
-    "lofi",
-    "lo fi",
-];
-
-/// Strict recording identity verifier: requires matching normalized artist AND title,
-/// rejects remix/cover/slowed/mashup mismatches when the requested title is not a variant,
-/// and enforces duration tolerance (+/- 15%) when both durations are known.
-pub fn is_strict_recording_match(
-    want_title: &str,
-    want_artist: &str,
-    want_duration_ms: Option<u64>,
-    cand_title: &str,
-    cand_artist: &str,
-    cand_duration_ms: u64,
-) -> bool {
-    let wt = normalize_text(want_title);
-    let wa = normalize_text(want_artist);
-    let ct = normalize_text(cand_title);
-    let ca = normalize_text(cand_artist);
-
-    if wt.is_empty() || wa.is_empty() || ct.is_empty() || ca.is_empty() {
-        return false;
-    }
-    let title_ok = ct == wt || ct.starts_with(&format!("{wt} ")) || ct.ends_with(&format!(" {wt}"));
-    let artist_ok = ca == wa || ca.contains(&wa) || wa.contains(&ca);
-    if !title_ok || !artist_ok {
-        return false;
-    }
-    for marker in VARIANT_MARKERS {
-        let want_has = wt.contains(marker);
-        let cand_has = ct.contains(marker);
-        if cand_has && !want_has {
-            return false;
-        }
-    }
-    if let Some(wd) = want_duration_ms {
-        if wd > 0 && cand_duration_ms > 0 {
-            let diff = cand_duration_ms.abs_diff(wd);
-            if diff > wd / 6 + 5_000 {
-                return false;
-            }
-        }
-    }
-    true
-}
 
 /// Generates explainable personalized mixes from local listening history, likes, genres, and skip ratios.
 pub fn generate_local_mixes(db: &Database) -> AppResult<Vec<RecommendationMix>> {
@@ -531,6 +463,13 @@ pub async fn generate_hybrid_recommendations(
         });
     }
 
+    // Avoid presenting identical collections under different names in a small library.
+    let mut collections = HashSet::new();
+    mixes.retain(|mix| {
+        let mut ids = mix.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        !ids.is_empty() && (mix.source != "local_behavioral" || collections.insert(ids.join("\n")))
+    });
     let mut recommended_artists: Vec<RecommendedArtist> = ranked_artists
         .iter()
         .take(6)
@@ -622,7 +561,7 @@ pub async fn generate_hybrid_recommendations(
                             if let Some((t, _)) = local_match {
                                 lb_items.push(track_to_hybrid_item(
                                     t,
-                                    format!("ListenBrainz CF exact match for {seed_artist}"),
+                                    format!("Library title and artist match for {seed_artist}"),
                                 ));
                                 continue;
                             }
@@ -634,7 +573,7 @@ pub async fn generate_hybrid_recommendations(
                             if let Some(ref os) = os_src {
                                 if let Ok(found) = os.search(&search_q, 3).await {
                                     resolved_remote = found.into_iter().find(|r| {
-                                        is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                        r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                     });
                                 }
                             }
@@ -642,7 +581,7 @@ pub async fn generate_hybrid_recommendations(
                                 if let Some(ref jf) = jf_src {
                                     if let Ok(found) = jf.search(&search_q, 3).await {
                                         resolved_remote = found.into_iter().find(|r| {
-                                            is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                            r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                         });
                                     }
                                 }
@@ -651,7 +590,7 @@ pub async fn generate_hybrid_recommendations(
                                 if let (Some(jam), Some(cid)) = (sources.jamendo, jam_id.as_deref()) {
                                     if let Ok(found) = jam.search_with_client_id(&search_q, cid, 3).await {
                                         resolved_remote = found.into_iter().find(|r| {
-                                            is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                            r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                         });
                                     }
                                 }
@@ -660,7 +599,7 @@ pub async fn generate_hybrid_recommendations(
                                 if let Some(au) = sources.audius {
                                     if let Ok(found) = au.search(&search_q, 3).await {
                                         resolved_remote = found.into_iter().find(|r| {
-                                            is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                            r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                         });
                                     }
                                 }
@@ -669,7 +608,7 @@ pub async fn generate_hybrid_recommendations(
                                 if let Some(ia) = sources.internet_archive {
                                     if let Ok(found) = ia.search(&search_q, 3).await {
                                         resolved_remote = found.into_iter().find(|r| {
-                                            is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                            r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                         });
                                     }
                                 }
@@ -678,14 +617,13 @@ pub async fn generate_hybrid_recommendations(
                                 if let Some(wm) = sources.wikimedia {
                                     if let Ok(found) = wm.search(&search_q, 3).await {
                                         resolved_remote = found.into_iter().find(|r| {
-                                            is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
+                                            r.is_streamable && is_strict_recording_match(&title, &artist, None, &r.title, &r.artist, r.duration_ms)
                                         });
                                     }
                                 }
                             }
 
-                            if let Some(mut remote) = resolved_remote {
-                                remote.is_exact_recording = true;
+                            if let Some(remote) = resolved_remote {
                                 let src_label = format!("{} (via ListenBrainz)", remote.source_kind.as_str());
                                 lb_items.push(HybridRecommendationItem {
                                     id: format!("lb-remote-{}-{}", remote.source_kind.as_str(), remote.external_id),
@@ -695,7 +633,7 @@ pub async fn generate_hybrid_recommendations(
                                     mbid: rec_mbid,
                                     availability: "playable_remote".into(),
                                     source_label: src_label,
-                                    reason: format!("ListenBrainz CF strict match for {seed_artist}"),
+                                    reason: format!("Title and artist match for {seed_artist} · recording unverified"),
                                     local_track: None,
                                     remote_track: Some(remote),
                                 });
@@ -832,6 +770,7 @@ mod tests {
                 bitrate: Some(320),
                 codec: Some("FLAC".into()),
                 artwork_path: None,
+                isrc: None,
                 file_hash: format!("hash-{i}"),
             };
             db.upsert_local_track(&format!("C:\\m\\{i}.flac"), &m, 100)
@@ -864,6 +803,7 @@ mod tests {
             bitrate: Some(320),
             codec: Some("FLAC".into()),
             artwork_path: None,
+            isrc: None,
             file_hash: "kn-hash-1".into(),
         };
         db.upsert_local_track("C:\\m\\kn.flac", &m, 100).unwrap();
@@ -887,6 +827,14 @@ mod tests {
 
     #[test]
     fn strict_recording_matcher_rejects_remixes_and_covers() {
+        for (title, artist, duration) in [
+            ("Signal", "Rose Ensemble", 180_000),
+            ("Signal II", "Rose", 180_000),
+            ("Signal", "Rose", 0),
+            ("Signal", "Rose", 195_000),
+        ] {
+            assert!(!is_strict_recording_match("Signal", "Rose", Some(180_000), title, artist, duration));
+        }
         assert!(is_strict_recording_match(
             "Midnight Horizon",
             "Synth Artist",

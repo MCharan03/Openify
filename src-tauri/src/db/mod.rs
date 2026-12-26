@@ -54,6 +54,28 @@ impl Database {
             );",
         )?;
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recordings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                catalogue TEXT NOT NULL,
+                catalogue_id TEXT NOT NULL,
+                UNIQUE(catalogue, catalogue_id)
+            );
+            CREATE TABLE IF NOT EXISTS recording_sources (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                canonical_id INTEGER NOT NULL REFERENCES recordings(id),
+                isrc TEXT, artist TEXT NOT NULL, title TEXT NOT NULL, album TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS recording_source_lookup ON recording_sources(canonical_id);
+            CREATE TABLE IF NOT EXISTS recording_matches (
+                recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
+                track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+                manual INTEGER NOT NULL,
+                confidence INTEGER NOT NULL,
+                checked_at INTEGER NOT NULL
+            );"
+        )?;
         let current: i64 = conn.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
@@ -221,6 +243,7 @@ impl Database {
             .optional()?;
 
         if let Some((id, prev_mod)) = existing {
+            Self::index_recording(&conn, id, meta)?;
             if prev_mod == modified_at {
                 return Ok((false, false, false));
             }
@@ -295,6 +318,7 @@ impl Database {
             ],
         )?;
 
+        Self::index_recording(&conn, conn.last_insert_rowid(), meta)?;
         Ok((true, false, false))
     }
 
@@ -415,6 +439,104 @@ impl Database {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64, offset as i64], Self::map_track)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn index_recording(conn: &Connection, id: i64, meta: &ExtractedMetadata) -> AppResult<()> {
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let artist = norm(&meta.artist);
+        let title = norm(&meta.title);
+        let album = norm(&meta.album);
+        let isrc = meta.isrc.as_ref().map(|v| v.trim().replace('-', "").to_ascii_uppercase())
+            .filter(|v| v.len() == 12 && v.bytes().all(|c| c.is_ascii_alphanumeric())
+                && v[..2].bytes().all(|c| c.is_ascii_uppercase()) && v[5..].bytes().all(|c| c.is_ascii_digit()));
+        let (kind, key) = if let Some(code) = &isrc {
+            ("isrc", code.clone())
+        } else if artist.is_empty() || title.is_empty() || artist == "unknown artist" ||
+            album.is_empty() || album == "unknown album" || meta.duration_ms == 0 {
+            ("file", meta.file_hash.clone())
+        } else {
+            ("metadata", serde_json::json!([artist,title,album,(meta.duration_ms + 500)/1000]).to_string())
+        };
+        conn.execute("INSERT OR IGNORE INTO recordings(catalogue,catalogue_id) VALUES(?1,?2)", params![kind,key])?;
+        conn.execute("INSERT INTO recording_sources(track_id,canonical_id,isrc,artist,title,album,duration_ms)
+            SELECT ?1,id,?2,?3,?4,?5,?6 FROM recordings WHERE catalogue=?7 AND catalogue_id=?8
+            ON CONFLICT(track_id) DO UPDATE SET canonical_id=excluded.canonical_id,isrc=excluded.isrc,
+            artist=excluded.artist,title=excluded.title,album=excluded.album,duration_ms=excluded.duration_ms",
+            params![id,isrc,artist,title,album,meta.duration_ms as i64,kind,key])?;
+        Ok(())
+    }
+
+    pub fn recording_match(&self, video: &str, correction: Option<i64>, suggested: Option<i64>)
+        -> AppResult<(i64, Option<i64>, bool)> {
+        self.associate_recording("youtube", video, correction, suggested)
+    }
+
+    pub fn associate_recording(&self, catalogue: &str, external: &str, correction: Option<i64>, suggested: Option<i64>)
+        -> AppResult<(i64, Option<i64>, bool)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO recordings(catalogue,catalogue_id) VALUES(?1,?2)
+                    ON CONFLICT(catalogue,catalogue_id) DO NOTHING", [catalogue, external])?;
+        let id: i64 = tx.query_row("SELECT id FROM recordings WHERE catalogue=?1 AND catalogue_id=?2",
+            params![catalogue, external], |r| r.get(0))?;
+        if correction == Some(0) {
+            tx.execute("DELETE FROM recording_matches WHERE recording_id=?1", [id])?;
+        }
+        let manual = correction.is_some_and(|n| n > 0);
+        let selected = if manual { correction } else { suggested };
+        tx.execute("INSERT INTO recording_matches(recording_id,track_id,manual,confidence,checked_at)
+                    VALUES(?1,?2,?3,?4,?5) ON CONFLICT(recording_id) DO UPDATE SET
+                    track_id=excluded.track_id, manual=excluded.manual, confidence=excluded.confidence,
+                    checked_at=excluded.checked_at WHERE excluded.manual OR recording_matches.manual=0",
+            params![id, selected, manual, if manual {100} else if selected.is_some() {90} else {0}, now_epoch()])?;
+        let (track, pinned) = tx.query_row("SELECT track_id,manual FROM recording_matches WHERE recording_id=?1",
+            [id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let canonical: Option<i64> = tx.query_row("SELECT canonical_id FROM recording_sources WHERE track_id=?1",
+            [track], |r| r.get(0)).optional()?;
+        tx.commit()?;
+        Ok((canonical.unwrap_or(id),track,pinned))
+    }
+
+    pub fn local_isrc(&self, track: i64) -> AppResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT isrc FROM recording_sources WHERE track_id=?1",
+            [track], |row| row.get::<_,Option<String>>(0)).optional()?.flatten())
+    }
+
+    pub fn local_recording_source(&self, track: &Track) -> AppResult<Option<String>> {
+        let usable = |path: &str| Path::new(path).is_file() && self.is_local_path_authorized(path);
+        if track.source_kind == "local" && usable(&track.file_path) {
+            return Ok(Some(track.file_path.clone()));
+        }
+        let paths = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT t.file_path FROM recording_sources a
+                 JOIN recording_sources b ON a.canonical_id=b.canonical_id
+                 JOIN tracks t ON t.id=b.track_id
+                 WHERE a.track_id=?1 AND b.track_id<>a.track_id AND t.source_kind='local'
+                 AND a.title=b.title AND a.artist=b.artist AND a.duration_ms>0 AND b.duration_ms>0
+                 AND abs(a.duration_ms-b.duration_ms)<=3000
+                 ORDER BY t.sample_rate DESC,t.bitrate DESC,t.id")?;
+            let rows = stmt.query_map([track.id], |row| row.get::<_,String>(0))?;
+            rows.collect::<Result<Vec<_>,_>>()?
+        };
+        Ok(paths.into_iter().find(|path| usable(path)))
+    }
+
+    pub fn catalogue_recordings(&self, tracks: Vec<Track>) -> AppResult<Vec<Track>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare("SELECT canonical_id,artist,title,duration_ms FROM recording_sources WHERE track_id=?1")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        for track in tracks {
+            let id = statement.query_row([track.id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?,
+                r.get::<_,String>(2)?, r.get::<_,i64>(3)? / 1000))).optional()?;
+            if id.is_none_or(|key| seen.insert(key)) {
+                results.push(track);
+            }
+        }
+        Ok(results)
     }
 
     pub fn get_track(&self, id: i64) -> AppResult<Option<Track>> {
@@ -901,8 +1023,53 @@ mod tests {
             bitrate: Some(320),
             codec: Some("FLAC".into()),
             artwork_path: None,
+            isrc: None,
             file_hash: hash.into(),
         }
+    }
+
+    #[test]
+    fn canonical_identity_distinguishes_versions_and_respects_isrc() {
+        let db = Database::open_in_memory().unwrap();
+        for (i, (album, duration, code)) in [
+            ("One", 180000, None), ("One", 180001, None),
+            ("Two", 180000, None), ("One", 200000, None),
+            ("Three", 180000, Some("US-ABC-24-12345")),
+            ("Four", 180000, Some("usabc2412345")),
+        ].into_iter().enumerate() {
+            let mut meta = sample_meta(&format!("fixture{i}"), "Signal");
+            meta.album = album.into();
+            meta.duration_ms = duration;
+            meta.isrc = code.map(str::to_owned);
+            db.upsert_local_track(&format!("fixture{i}.wav"), &meta, 1).unwrap();
+        }
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT canonical_id FROM recording_sources ORDER BY track_id").unwrap();
+        let ids = stmt.query_map([], |r| r.get::<_,i64>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[3]);
+        assert_eq!(ids[4], ids[5]);
+    }
+
+    #[test]
+    fn recording_fallback_uses_only_an_indexed_copy_of_the_same_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut indexed = Vec::new();
+        for (i, title) in ["Signal", "Signal (Live)", "Signal"].into_iter().enumerate() {
+            let mut meta = sample_meta(&format!("test-{i}"),title);
+            meta.isrc = Some("USABC2412345".into());
+            let file = dir.path().join(format!("source-{i}.wav"));
+            if i != 0 { std::fs::write(&file, b"test file").unwrap(); }
+            db.upsert_local_track(file.to_str().unwrap(), &meta, 1).unwrap();
+            indexed.push(file);
+        }
+        let tracks = db.list_tracks(10,0).unwrap();
+        assert_eq!(db.catalogue_recordings(tracks.clone()).unwrap().len(), 2);
+        let missing = tracks.iter().find(|t| t.file_path == indexed[0].to_string_lossy()).unwrap();
+        assert_eq!(db.local_recording_source(missing).unwrap().as_deref(), indexed[2].to_str());
     }
 
     #[test]
@@ -971,6 +1138,9 @@ mod tests {
             is_streamable: true,
             availability: Some("full_track".into()),
             is_exact_recording: false,
+            playback_kind: Some("on_demand".into()),
+            rights_basis: Some("CC BY 4.0".into()),
+            provenance_url: Some("https://archive.org/details/gd1977-05-08".into()),
         };
         let saved = db.upsert_remote_track(&rt).unwrap();
         assert!(saved.id > 0);

@@ -37,14 +37,8 @@ export function TitleBar({
     if (isTauriRuntime()) void musicApi.windowClose();
   };
 
-  const themeLabel =
-    prefs.theme === 'soft-light-glass'
-      ? 'Soft Glass'
-      : prefs.theme === 'light'
-        ? 'Light'
-        : prefs.theme === 'amoled'
-          ? 'AMOLED'
-          : 'Dark';
+  const isDark = prefs.theme === 'dark' || prefs.theme === 'amoled';
+  const themeLabel = isDark ? 'Dark' : 'Light';
 
   return (
     <header
@@ -57,11 +51,12 @@ export function TitleBar({
           className="w-7 h-7 rounded-xl flex items-center justify-center shadow-sm"
           style={{
             background: 'linear-gradient(135deg, var(--pw-accent), var(--pw-accent-secondary))',
+            color: 'var(--pw-on-accent)',
           }}
         >
           <svg
             viewBox="0 0 24 24"
-            className="w-4 h-4 text-white"
+            className="w-4 h-4"
             fill="none"
             stroke="currentColor"
             strokeWidth="2.2"
@@ -103,18 +98,16 @@ export function TitleBar({
       {/* Quick Actions + Custom Windows Controls */}
       <div className="flex items-center gap-1.5">
         <button
+          type="button"
+          role="switch"
+          aria-checked={isDark}
           onClick={onCycleTheme}
-          title="Switch appearance theme"
-          aria-label={`Current theme ${themeLabel}. Click to cycle theme`}
-          className="pw-glass-pill pw-focus-ring h-8 px-2.5 rounded-full text-xs font-medium flex items-center gap-1.5 hover:opacity-90 cursor-pointer"
-          style={{ color: 'var(--pw-text-secondary)' }}
+          title={`Appearance: ${themeLabel}. Activate to switch mode`}
+          aria-label={`Switch to ${isDark ? 'light' : 'dark'} theme`}
+          className="pw-theme-switch pw-focus-ring"
         >
-          {prefs.theme === 'dark' || prefs.theme === 'amoled' ? (
-            <Moon className="w-3.5 h-3.5" />
-          ) : (
-            <Sun className="w-3.5 h-3.5" />
-          )}
-          <span className="hidden md:inline">{themeLabel}</span>
+          <span className="pw-theme-switch-icon" aria-hidden="true"><Sun className="w-4 h-4" /></span>
+          <span className="pw-theme-switch-icon" aria-hidden="true"><Moon className="w-4 h-4" /></span>
         </button>
 
         <button

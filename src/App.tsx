@@ -1,3 +1,6 @@
+import YouTubeSearch from './components/YouTubeSearch';
+import RecordingCatalogue from './components/RecordingCatalogue';
+import YouTubeKeySettings from './components/YouTubeKeySettings';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -33,7 +36,7 @@ import { type NavSection, Sidebar } from './components/Sidebar';
 import { TitleBar } from './components/TitleBar';
 import { TrackList } from './components/TrackList';
 import { formatDuration, isTauriRuntime, musicApi, resolveArtworkSrc } from './services/api';
-import { DynamicThemeEngine } from './services/dynamicThemeEngine';
+import { DEFAULT_SOFT_LIGHT_PALETTE, DynamicThemeEngine } from './services/dynamicThemeEngine';
 import type {
   AlbumSummary,
   AppPreferences,
@@ -115,37 +118,11 @@ function getGreeting(): string {
   return 'Good evening';
 }
 
-function remoteToTrack(rt: RemoteTrackResult, idx: number): Track {
-  return {
-    id: -(idx + 1 + Math.floor(Math.random() * 100000)),
-    sourceKind: rt.sourceKind,
-    externalId: rt.externalId,
-    filePath: rt.streamUrl,
-    fileHash: null,
-    title: rt.title,
-    artist: rt.artist,
-    album: rt.album ?? (rt.sourceKind === 'radio_browser' ? 'Live Radio' : rt.sourceKind),
-    albumArtist: null,
-    genre: rt.genre,
-    year: null,
-    trackNumber: null,
-    discNumber: null,
-    durationMs: rt.durationMs,
-    sampleRate: null,
-    bitrate: null,
-    codec: rt.sourceKind === 'radio_browser' ? 'LIVE' : 'STREAM',
-    artworkPath: rt.artworkUrl,
-    liked: false,
-    playCount: 0,
-    addedAt: 0,
-    modifiedAt: 0,
-  };
-}
-
 export function App() {
   const [nav, setNav] = useState<NavSection>({ kind: 'home' });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [playback, setPlayback] = useState<PlaybackStateSnapshot>(INITIAL_PLAYBACK);
+  const [videoTitle, setVideoTitle] = useState('');
   const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
 
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -163,7 +140,7 @@ export function App() {
   const [stats, setStats] = useState<ListeningStats | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchFilter, setSearchFilter] = useState<'all' | 'songs' | 'artists' | 'albums' | 'playlists'>('all');
+  const [searchFilter, setSearchFilter] = useState<'all' | 'songs' | 'artists' | 'albums' | 'playlists' | 'videos'>('all');
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const [unifiedSearch, setUnifiedSearch] = useState<UnifiedSearchResults | null>(null);
   const [searching, setSearching] = useState(false);
@@ -192,6 +169,8 @@ export function App() {
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const libraryRefreshRef = useRef(0);
+  const prefsRevisionRef = useRef(0);
   const scrobbleRef = useRef<{ key: string; listenedMs: number; lastTickAt: number; submitted: boolean }>({
     key: '',
     listenedMs: 0,
@@ -201,9 +180,10 @@ export function App() {
 
   const refreshLibrary = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    const refreshId = ++libraryRefreshRef.current;
     setLoadingLibrary(true);
     try {
-      const [tr, al, ar, pl, rc, ra, lk, wf, dev, pr, hb, st, hist, caps] = await Promise.all([
+      const [tr, al, ar, pl, rc, ra, lk] = await Promise.all([
         musicApi.listTracks(500, 0),
         musicApi.listAlbums(),
         musicApi.listArtists(),
@@ -211,14 +191,8 @@ export function App() {
         musicApi.listRecentlyPlayed(30),
         musicApi.listRecentlyAdded(24),
         musicApi.listLikedTracks(),
-        musicApi.listWatchedFolders(),
-        musicApi.listAudioDevices(),
-        musicApi.getPreferences(),
-        musicApi.getHybridRecommendations().catch(() => null),
-        musicApi.getListeningStats().catch(() => null),
-        musicApi.listSearchHistory().catch(() => []),
-        musicApi.getProviderCapabilities().catch(() => []),
       ]);
+      if (refreshId !== libraryRefreshRef.current) return;
       setTracks(tr);
       setAlbums(al);
       setArtists(ar);
@@ -226,37 +200,39 @@ export function App() {
       setRecentTracks(rc);
       setRecentlyAdded(ra);
       setLikedTracks(lk);
-      setWatchedFolders(wf);
-      setDevices(dev);
-      setPrefs({ ...DEFAULT_PREFS, ...pr });
-      if (hb) setHybridRecs(hb);
-      if (st) setStats(st);
-      setSearchHistory(hist);
-      setCapabilities(caps);
-    } catch (err) {
-      setStatusMessage(String(err));
-    } finally {
       setLoadingLibrary(false);
+
+      const prefsRevision = prefsRevisionRef.current;
+      void Promise.all([
+        musicApi.listWatchedFolders().catch(() => []),
+        musicApi.listAudioDevices().catch(() => []),
+        musicApi.getPreferences().catch(() => null),
+        musicApi.getHybridRecommendations().catch(() => null),
+        musicApi.getListeningStats().catch(() => null),
+        musicApi.listSearchHistory().catch(() => []),
+        musicApi.getProviderCapabilities().catch(() => []),
+      ]).then(([wf, dev, pr, hb, st, hist, caps]) => {
+        if (refreshId !== libraryRefreshRef.current) return;
+        setWatchedFolders(wf);
+        setDevices(dev);
+        if (pr && prefsRevision === prefsRevisionRef.current) setPrefs({ ...DEFAULT_PREFS, ...pr });
+        if (hb) setHybridRecs(hb);
+        if (st) setStats(st);
+        setSearchHistory(hist);
+        setCapabilities(caps);
+      });
+    } catch (err) {
+      if (refreshId === libraryRefreshRef.current) {
+        setStatusMessage(String(err));
+        setLoadingLibrary(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void refreshLibrary();
     if (!isTauriRuntime()) {
-      DynamicThemeEngine.applyAppearance(
-        {
-          primaryAccent: '#6B5CE7',
-          secondaryAccent: '#4C8CE6',
-          ambient1: '#DCD2F3',
-          ambient2: '#DCEAF7',
-          ambient3: '#F5D5CB',
-          glassTint: 'rgba(255,255,255,0.74)',
-          progressColor: '#6B5CE7',
-          activeNav: 'rgba(220,210,243,0.58)',
-          buttonHighlight: 'rgba(107,92,231,0.14)',
-        },
-        DEFAULT_PREFS,
-      );
+      DynamicThemeEngine.applyAppearance(DEFAULT_SOFT_LIGHT_PALETTE, DEFAULT_PREFS);
       return;
     }
 
@@ -337,16 +313,29 @@ export function App() {
   // Debounced unified search
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setUnifiedSearch(null);
+    if (searchFilter === 'videos' || nav.kind !== 'search') {
+      setSearching(false);
       return;
     }
+    const trimmed = searchQuery.trim();
+    setSearching(false);
+    setUnifiedSearch(null);
+    if (!trimmed) return;
     let cancelled = false;
+    let onlineFinished = false;
+    setSearching(true);
+    const localTimer = window.setTimeout(() => {
+      void musicApi.searchLocalTracks(trimmed, 60).then(localTracks => {
+        if (!cancelled && !onlineFinished && localTracks.length) {
+          setUnifiedSearch({ query: trimmed, localTracks, remoteTracks: [],
+            remoteArtists: [], remotePlaylists: [], providerStatuses: [] });
+        }
+      }).catch(() => undefined);
+    }, 60);
     const timer = window.setTimeout(async () => {
-      setSearching(true);
       try {
         const res = await musicApi.searchUnified(trimmed, true, true);
+        onlineFinished = true;
         if (!cancelled) {
           setUnifiedSearch(res);
           const hist = await musicApi.listSearchHistory().catch(() => []);
@@ -357,12 +346,13 @@ export function App() {
       } finally {
         if (!cancelled) setSearching(false);
       }
-    }, 280);
+    }, 180);
     return () => {
       cancelled = true;
+      window.clearTimeout(localTimer);
       window.clearTimeout(timer);
     };
-  }, [searchQuery]);
+  }, [searchQuery, searchFilter === 'videos', nav.kind === 'search']);
 
   // Explore & regional radio loaders
   useEffect(() => {
@@ -403,26 +393,32 @@ export function App() {
     }
   };
 
-  const handlePlayQueue = async (list: Track[], index: number) => {
+  const handlePlayQueue = useCallback(async (list: Track[], index: number) => {
     if (!isTauriRuntime()) return;
     await musicApi.playQueue(list, index);
     const snap = await musicApi.getPlaybackState();
     setPlayback(snap);
-  };
+  }, []);
 
   const handlePlayRemote = async (list: RemoteTrackResult[], index: number) => {
     if (!isTauriRuntime()) return;
-    const mapped = await Promise.all(
-      list.map(async (rt, i) => {
-        try {
-          return await musicApi.persistRemoteTrack(rt);
-        } catch {
-          return remoteToTrack(rt, i);
-        }
-      }),
-    );
-    await handlePlayQueue(mapped, index);
-    await refreshLibrary();
+    try {
+      const selected = list[index];
+      if (!selected?.isStreamable || selected.availability === 'unavailable') {
+        setStatusMessage('This result has no available stream.');
+        return;
+      }
+      const eligible = list.filter(track => track.isStreamable && track.availability !== 'unavailable');
+      const mapped = await Promise.allSettled(eligible.map(rt => musicApi.persistRemoteTrack(rt)));
+      const chosen = mapped[eligible.indexOf(selected)];
+      if (chosen.status === 'rejected') throw chosen.reason;
+      const queue = mapped.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+      await handlePlayQueue(queue, queue.indexOf(chosen.value));
+      if (queue.length < eligible.length) setStatusMessage('Some source results could not be saved and were skipped.');
+      await refreshLibrary();
+    } catch (err) {
+      setStatusMessage(`Could not save this source result to your library: ${String(err)}`);
+    }
   };
 
   const handlePlayHybridMix = async (mix: HybridMix) => {
@@ -433,8 +429,9 @@ export function App() {
       else if (item.remoteTrack) {
         try {
           playable.push(await musicApi.persistRemoteTrack(item.remoteTrack));
-        } catch {
-          playable.push(remoteToTrack(item.remoteTrack, idx));
+        } catch (err) {
+          setStatusMessage(`Could not save ${item.title} from its source: ${String(err)}`);
+          return;
         }
       }
     }
@@ -446,22 +443,68 @@ export function App() {
     await refreshLibrary();
   };
 
-  const handleToggleLike = async (trackId: number) => {
+  const handleToggleLike = useCallback(async (trackId: number) => {
     if (!isTauriRuntime() || trackId < 0) return;
     await musicApi.toggleLikeTrack(trackId);
     await refreshLibrary();
-  };
+  }, [refreshLibrary]);
 
-  const handleCreatePlaylist = async () => {
-    if (!isTauriRuntime()) return;
-    const name = window.prompt('New playlist name:');
-    if (name && name.trim()) {
-      await musicApi.createPlaylist(name.trim());
+  const handleAddToPlaylist = useCallback((playlistId: number, trackId: number) => {
+    void musicApi.addTrackToPlaylist(playlistId, trackId).then(refreshLibrary);
+  }, [refreshLibrary]);
+
+  const libraryMatches = useMemo(() => {
+    const query = searchQuery.trim().normalize('NFKC').toLowerCase();
+    if (!query || nav.kind !== 'search') return [];
+    const matches = (label: string) => label.normalize('NFKC').toLowerCase().includes(query);
+    return [
+      ...artists.filter(a => matches(a.artist)).map(a => ({
+        kind: 'artist' as const, artist: a.artist, label: a.artist, art: a.artworkPath, detail: 'Artist',
+      })),
+      ...albums.filter(a => matches(a.album)).map(a => ({
+        kind: 'album' as const, album: a.album, artist: a.artist, label: a.album, art: a.artworkPath, detail: a.artist,
+      })),
+      ...playlists.filter(p => matches(p.name)).map(p => ({
+        kind: 'playlist' as const, id: p.id, name: p.name, label: p.name, art: null, detail: 'Playlist',
+      })),
+    ].filter(item => searchFilter === 'all' || searchFilter === item.kind + 's');
+  }, [searchQuery, nav.kind, searchFilter, artists, albums, playlists]);
+
+  const handleOpenAlbum = useCallback((album: string, artist: string) => {
+    setNav({ kind: 'album', album, artist });
+  }, []);
+
+  const handleOpenArtist = useCallback((artist: string) => {
+    setNav({ kind: 'artist', artist });
+  }, []);
+
+  const playlistDialog = useRef<HTMLDialogElement>(null);
+  const [playlistName, setPlaylistName] = useState('');
+  const [savingPlaylist, setSavingPlaylist] = useState(false);
+  const [playlistError, setPlaylistError] = useState('');
+  const handleCreatePlaylist = () => {
+    setPlaylistName('');
+    setPlaylistError('');
+    playlistDialog.current?.showModal();
+  };
+  const savePlaylist = async () => {
+    const title = playlistName.trim();
+    if (!title || savingPlaylist) return;
+    setSavingPlaylist(true);
+    try {
+      const saved = await musicApi.createPlaylist(title);
+      playlistDialog.current?.close();
+      setNav({ kind: 'playlist', id: saved.id, name: saved.name });
       await refreshLibrary();
+    } catch (e) {
+      setPlaylistError(String(e));
+    } finally {
+      setSavingPlaylist(false);
     }
   };
 
   const savePrefs = async (next: AppPreferences) => {
+    prefsRevisionRef.current += 1;
     setPrefs(next);
     if (isTauriRuntime()) {
       await musicApi.setPreferences(next);
@@ -469,9 +512,8 @@ export function App() {
   };
 
   const handleCycleTheme = () => {
-    const order: AppPreferences['theme'][] = ['soft-light-glass', 'light', 'dark', 'amoled'];
-    const idx = order.indexOf(prefs.theme);
-    const nextTheme = order[(idx + 1) % order.length];
+    const nextTheme: AppPreferences['theme'] =
+      prefs.theme === 'dark' || prefs.theme === 'amoled' ? 'soft-light-glass' : 'dark';
     void savePrefs({ ...prefs, theme: nextTheme });
   };
 
@@ -483,6 +525,22 @@ export function App() {
     else if (librarySort === 'plays') copy.sort((a, b) => b.playCount - a.playCount);
     return copy;
   }, [tracks, librarySort]);
+  const recentPreviewTracks = useMemo(() => recentTracks.slice(0, 10), [recentTracks]);
+  const activeAlbumTracks = useMemo(
+    () => nav.kind === 'album' ? tracks.filter((t) => t.album === nav.album && t.artist === nav.artist) : [],
+    [tracks, nav],
+  );
+  const activeArtistTracks = useMemo(
+    () => nav.kind === 'artist' ? tracks.filter((t) => t.artist === nav.artist) : [],
+    [tracks, nav],
+  );
+  const handleRemoveFromPlaylist = useCallback(async (trackId: number) => {
+    if (nav.kind !== 'playlist') return;
+    const playlistId = nav.id;
+    await musicApi.removeTrackFromPlaylist(playlistId, trackId);
+    setPlaylistTracks(await musicApi.listPlaylistTracks(playlistId));
+    await refreshLibrary();
+  }, [nav, refreshLibrary]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -576,6 +634,23 @@ export function App() {
       />
 
       <div className="flex-1 flex gap-3 px-3 pb-3 min-h-0 overflow-hidden">
+        <dialog ref={playlistDialog} className="pw-new-playlist" aria-labelledby="pw-playlist-name"
+          onCancel={e => { if (savingPlaylist) e.preventDefault(); }}>
+          <form className="space-y-5" onSubmit={event => { event.preventDefault(); void savePlaylist(); }}>
+            <h2 className="text-2xl font-bold tracking-tight" id="pw-playlist-name">Create playlist</h2>
+            <label className="block text-sm font-medium">Playlist name
+              <input autoFocus required maxLength={128} value={playlistName} onChange={e => setPlaylistName(e.target.value)}
+                className="pw-focus-ring pw-glass-pill w-full block rounded-xl px-4 py-3 mt-2" />
+            </label>
+            {playlistError && <p role="alert">{playlistError}</p>}
+            <div className="flex gap-3 justify-end">
+              <button type="button" className="pw-focus-ring px-3 py-2" disabled={savingPlaylist}
+                onClick={() => playlistDialog.current?.close()}>Cancel</button>
+              <button className="pw-focus-ring pw-btn-primary rounded-full px-5 py-2"
+                disabled={savingPlaylist || !playlistName.trim()}>{savingPlaylist ? 'Saving…' : 'Create'}</button>
+            </div>
+          </form>
+        </dialog>
         <Sidebar
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
@@ -586,7 +661,7 @@ export function App() {
         />
 
         <main
-          aria-label="Main workspace"
+          aria-label="Main workspace" data-screen={nav.kind}
           className="pw-glass-stage rounded-3xl flex-1 overflow-y-auto px-6 py-5 space-y-7 min-w-0"
         >
           {statusMessage && (
@@ -605,33 +680,31 @@ export function App() {
           {/* HOME */}
           {nav.kind === 'home' && (
             <div className="space-y-8">
-              <section className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h1 className="text-3xl font-bold tracking-tight">{getGreeting()}</h1>
-                  <p className="text-sm mt-1" style={{ color: 'var(--pw-text-secondary)' }}>
-                    {tracks.length} local tracks indexed · {hybridRecs?.cloudStatus ?? 'Ready'}
+              <section className="pw-listening-room">
+                <div className="min-w-0 relative z-10">
+                  <h1>{getGreeting()}</h1>
+                  <p className="mt-2 text-sm">
+                    {tracks.length ? `${tracks.length} ${tracks.length === 1 ? 'track' : 'tracks'} in your library` : 'Bring your music into PulseWave'}
                   </p>
+                  <div className="flex flex-wrap gap-3 mt-6">
+                    {recentTracks[0] && <button className="pw-btn-primary pw-focus-ring flex items-center gap-2 rounded-full px-5 py-3"
+                      onClick={() => void handlePlayQueue(recentTracks, 0)}>
+                      <Play className="w-4 h-4 fill-current" /> Play recent
+                    </button>}
+                    <button className="pw-btn-primary pw-focus-ring flex items-center gap-2 rounded-full px-5 py-3"
+                      onClick={handleAddFolder}><FolderPlus className="w-4 h-4" />Add music</button>
+                    <button className="pw-glass-pill pw-focus-ring rounded-full px-5 py-3"
+                      onClick={() => {setSearchFilter('all'); setNav({kind:'search'});}}>Search music</button>
+                  </div>
                 </div>
-                {recentTracks[0] && (
-                  <button
-                    onClick={() => void handlePlayQueue(recentTracks, 0)}
-                    className="pw-glass-card pw-focus-ring rounded-2xl p-2.5 pr-4 flex items-center gap-3 cursor-pointer"
-                  >
-                    <div className="w-11 h-11 rounded-xl overflow-hidden shrink-0">
-                      <ArtworkImg src={recentTracks[0].artworkPath} alt={recentTracks[0].album} className="w-full h-full" />
-                    </div>
-                    <div className="text-left min-w-0 max-w-[200px]">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--pw-accent)' }}>
-                        Continue Listening
-                      </div>
-                      <div className="text-xs font-semibold truncate">{recentTracks[0].title}</div>
-                      <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-muted)' }}>
-                        {recentTracks[0].artist}
-                      </div>
-                    </div>
-                    <Play className="w-4 h-4 fill-current shrink-0" style={{ color: 'var(--pw-accent)' }} />
-                  </button>
-                )}
+                {recentTracks[0] ? <button className="pw-featured-cover pw-focus-ring" onClick={() => void handlePlayQueue(recentTracks, 0)}
+                  aria-label={'Play ' + recentTracks[0].title}>
+                  <ArtworkImg src={recentTracks[0].artworkPath} alt="" className="w-full h-full" />
+                  <span className="absolute bottom-0 inset-x-0 text-left px-4 pb-3 pt-9 text-white bg-gradient-to-t from-black/90 to-transparent">
+                    <strong className="block truncate">{recentTracks[0].title}</strong>
+                    <span className="block text-xs truncate">{recentTracks[0].artist}</span>
+                  </span>
+                </button> : <div className="pw-rose-disc" aria-hidden="true" />}
               </section>
 
               {/* Hybrid Daily Flow & Personalized Mixes */}
@@ -639,7 +712,7 @@ export function App() {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Sparkles className="w-4 h-4" style={{ color: 'var(--pw-accent)' }} />
-                    <h2 className="text-lg font-bold tracking-tight">Daily Flow &amp; Cloud Intelligence</h2>
+                    <h2 className="text-lg font-bold tracking-tight">Made for you</h2>
                   </div>
                   <button
                     onClick={() => void refreshLibrary()}
@@ -691,7 +764,7 @@ export function App() {
                   </div>
                 ) : (
                   <div className="pw-glass-card rounded-3xl p-6 text-sm" style={{ color: 'var(--pw-text-secondary)' }}>
-                    Add a local music folder or explore Audius / Radio Browser to generate your personalized Daily Flow and Regional Mixes.
+                    Play or like a few songs to shape your first mix.
                   </div>
                 )}
               </section>
@@ -749,14 +822,14 @@ export function App() {
                 <section className="space-y-3">
                   <h2 className="text-lg font-bold tracking-tight">Recently Played</h2>
                   <TrackList
-                    tracks={recentTracks.slice(0, 10)}
+                    tracks={recentPreviewTracks}
                     currentTrackId={playback.currentTrack?.id}
                     playlists={playlists}
                     onPlayTrack={handlePlayQueue}
                     onToggleLike={handleToggleLike}
-                    onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
-                    onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                    onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
+                    onAddToPlaylist={handleAddToPlaylist}
+                    onOpenAlbum={handleOpenAlbum}
+                    onOpenArtist={handleOpenArtist}
                   />
                 </section>
               )}
@@ -768,20 +841,21 @@ export function App() {
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-2xl font-bold tracking-tight">Unified Search</h1>
+                  <h1 className="text-2xl font-bold tracking-tight">{searchFilter === 'videos' ? 'YouTube videos' : 'Search music'}</h1>
                   <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
-                    Queries Local FTS5, Audius, Internet Archive, Radio Browser, and configured Jamendo/SoundCloud in parallel
+                    {searchFilter === 'videos' ? 'Watch with the official YouTube player' : 'Recordings, artists, albums and live radio'}
                   </p>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {(['all', 'songs', 'artists', 'albums', 'playlists'] as const).map((f) => (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['all', 'songs', 'artists', 'albums', 'playlists', 'videos'] as const).map((f) => (
                     <button
                       key={f}
+                      aria-pressed={searchFilter === f}
                       onClick={() => setSearchFilter(f)}
                       className="pw-focus-ring px-3 py-1.5 rounded-full text-xs font-semibold capitalize cursor-pointer"
                       style={{
                         background: searchFilter === f ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
-                        color: searchFilter === f ? '#ffffff' : 'var(--pw-text-secondary)',
+                        color: searchFilter === f ? 'var(--pw-on-accent)' : 'var(--pw-text-secondary)',
                       }}
                     >
                       {f}
@@ -810,14 +884,37 @@ export function App() {
                 </div>
               )}
 
-              {searching && (
+              {libraryMatches.length > 0 && <section aria-label="Library matches" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                {libraryMatches.map(item => <button
+                  key={JSON.stringify(item)}
+                  onClick={() => setNav(item)}
+                  className="pw-glass-card pw-focus-ring flex items-center gap-3 rounded-2xl p-3 text-left min-w-0">
+                  <div className={`w-14 h-14 shrink-0 overflow-hidden ${item.kind === 'artist' ? 'rounded-full' : 'rounded-xl'}`}>
+                    <ArtworkImg src={item.art} alt="" className="w-full h-full" />
+                  </div>
+                  <span className="min-w-0">
+                    <strong className="block truncate">{item.label}</strong>
+                    <span className="block truncate text-sm" style={{ color: 'var(--pw-text-secondary)' }}>{item.detail}</span>
+                  </span>
+                </button>)}
+              </section>}
+              {(searchFilter === 'albums' || searchFilter === 'playlists') && searchQuery.trim() && !libraryMatches.length &&
+                <p role="status">No matching {searchFilter} in your library.</p>}
+              {(searchFilter === 'all' || searchFilter === 'songs') && searchQuery.trim().length >= 2 &&
+                <RecordingCatalogue key={searchQuery.trim()} query={searchQuery.trim()} tracks={tracks} play={handlePlayQueue} />}
+              {searchFilter === 'videos' && searchQuery.trim().length > 0 && searchQuery.trim().length < 3 &&
+                <p role="status">Enter at least three characters to search YouTube.</p>}
+              {searchFilter === 'videos' && searchQuery.trim().length >= 3 &&
+                <YouTubeSearch key={searchQuery.trim()} query={searchQuery.trim()} tracks={tracks} play={handlePlayQueue} onVideo={setVideoTitle} />}
+              {searching && <div role="status">Searching online sources…</div>}
+              {searching && !unifiedSearch && (
                 <div className="space-y-2 animate-pulse">
                   <div className="h-10 rounded-2xl pw-glass-card" />
                   <div className="h-10 rounded-2xl pw-glass-card" />
                 </div>
               )}
 
-              {unifiedSearch && (
+              {unifiedSearch && searchFilter !== 'videos' && (
                 <div className="space-y-6">
                   <div className="flex flex-wrap gap-2">
                     {unifiedSearch.providerStatuses.map((ps) => (
@@ -842,24 +939,24 @@ export function App() {
                             playlists={playlists}
                             onPlayTrack={handlePlayQueue}
                             onToggleLike={handleToggleLike}
-                            onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                            onAddToPlaylist={handleAddToPlaylist}
                           />
                         </section>
                       )}
 
-                      <section className="space-y-2">
+                      {!searching && <section className="space-y-2">
                         <h2 className="text-base font-bold">
-                          Authorized Online &amp; Live Radio ({unifiedSearch.remoteTracks.length})
+                          Online audio &amp; radio ({unifiedSearch.remoteTracks.length})
                         </h2>
                         {unifiedSearch.remoteTracks.length === 0 ? (
                           <div className="pw-glass-card rounded-2xl p-6 text-xs" style={{ color: 'var(--pw-text-muted)' }}>
-                            No authorized remote tracks matched this query.
+                            No online audio results. Try another title or check your sources in Settings.
                           </div>
                         ) : (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                             {unifiedSearch.remoteTracks.map((rt, idx) => (
                               <div
-                                key={`${rt.sourceKind}-${rt.externalId}-${idx}`}
+                                key={`${rt.sourceKind}-${rt.externalId}`}
                                 className="pw-glass-card rounded-2xl p-3 flex items-center justify-between gap-3"
                               >
                                 <div className="flex items-center gap-3 min-w-0">
@@ -871,23 +968,48 @@ export function App() {
                                     <div className="text-[11px] truncate" style={{ color: 'var(--pw-text-secondary)' }}>
                                       {rt.artist}
                                     </div>
-                                    <div className="flex items-center gap-1.5 mt-1">
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                       <span className="pw-glass-pill px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase">
                                         {rt.sourceKind}
                                       </span>
                                       <span className="pw-glass-pill px-2 py-0.5 rounded-full text-[10px]" style={{ color: 'var(--pw-accent)' }}>
-                                        {rt.sourceKind === 'radio_browser'
-                                          ? 'Live Radio'
-                                          : rt.isExactRecording
-                                            ? 'Exact Recording'
-                                            : 'Indie / Remix'}
+                                        {!rt.isStreamable || rt.availability === 'unavailable'
+                                          ? 'Unavailable'
+                                          : rt.availability === 'preview' || rt.playbackKind === 'preview'
+                                          ? 'Preview only'
+                                          : rt.availability === 'live_radio'
+                                          ? 'Live radio'
+                                          : rt.availability === 'provider_stream'
+                                            ? 'Provider stream · checked on play'
+                                          : rt.availability === 'rights_verified_full_track'
+                                            ? 'Open license reported'
+                                            : rt.availability === 'full_track'
+                                              ? 'Provider reports full audio'
+                                              : 'Availability unverified'}
                                       </span>
+                                      {!rt.isExactRecording && rt.availability !== 'live_radio' && (
+                                        <span className="text-[10px]" style={{ color: 'var(--pw-text-muted)' }}>
+                                          Recording identity unverified
+                                        </span>
+                                      )}
                                     </div>
+                                    {(rt.rightsBasis || rt.provenanceUrl) && (
+                                      <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[10px]" style={{ color: 'var(--pw-text-muted)' }}>
+                                        {rt.rightsBasis && <span className="truncate max-w-48">License: {rt.rightsBasis}</span>}
+                                        {rt.provenanceUrl?.startsWith('https://') && (
+                                          <a href={rt.provenanceUrl} target="_blank" rel="noreferrer" className="pw-focus-ring underline underline-offset-2">
+                                            Source details
+                                          </a>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                                 <button
                                   onClick={() => void handlePlayRemote(unifiedSearch.remoteTracks, idx)}
                                   aria-label={`Play ${rt.title}`}
+                                  disabled={!rt.isStreamable || rt.availability === 'unavailable'}
+                                  title={rt.isStreamable && rt.availability !== 'unavailable' ? 'Play source stream' : 'No playable stream is available'}
                                   className="pw-btn-primary pw-focus-ring w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
                                 >
                                   <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
@@ -896,7 +1018,7 @@ export function App() {
                             ))}
                           </div>
                         )}
-                      </section>
+                      </section>}
                     </>
                   )}
 
@@ -945,7 +1067,7 @@ export function App() {
                       className="pw-focus-ring px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer"
                       style={{
                         background: exploreGenre === g ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
-                        color: exploreGenre === g ? '#ffffff' : 'var(--pw-text-secondary)',
+                        color: exploreGenre === g ? 'var(--pw-on-accent)' : 'var(--pw-text-secondary)',
                       }}
                     >
                       {g}
@@ -996,7 +1118,7 @@ export function App() {
                         className="pw-focus-ring px-3 py-1 rounded-full text-xs font-semibold capitalize cursor-pointer"
                         style={{
                           background: radioLang === lang ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
-                          color: radioLang === lang ? '#ffffff' : 'var(--pw-text-secondary)',
+                          color: radioLang === lang ? 'var(--pw-on-accent)' : 'var(--pw-text-secondary)',
                         }}
                       >
                         {lang}
@@ -1034,7 +1156,7 @@ export function App() {
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight">Your Library ({tracks.length})</h1>
                   <p className="text-xs mt-0.5" style={{ color: 'var(--pw-text-secondary)' }}>
-                    {albums.length} albums · {artists.length} artists
+                    {albums.length} {albums.length === 1 ? 'album' : 'albums'} · {artists.length} {artists.length === 1 ? 'artist' : 'artists'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1099,9 +1221,9 @@ export function App() {
                   playlists={playlists}
                   onPlayTrack={handlePlayQueue}
                   onToggleLike={handleToggleLike}
-                  onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
-                  onOpenAlbum={(album, artist) => setNav({ kind: 'album', album, artist })}
-                  onOpenArtist={(artist) => setNav({ kind: 'artist', artist })}
+                  onAddToPlaylist={handleAddToPlaylist}
+                  onOpenAlbum={handleOpenAlbum}
+                  onOpenArtist={handleOpenArtist}
                 />
               )}
             </div>
@@ -1117,7 +1239,7 @@ export function App() {
                 playlists={playlists}
                 onPlayTrack={handlePlayQueue}
                 onToggleLike={handleToggleLike}
-                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                onAddToPlaylist={handleAddToPlaylist}
               />
             </div>
           )}
@@ -1125,7 +1247,7 @@ export function App() {
           {nav.kind === 'liked' && (
             <div className="space-y-5">
               <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl flex items-center justify-center bg-rose-500/15 text-rose-500">
+                <div className="w-12 h-12 rounded-2xl flex items-center justify-center" style={{ background: 'var(--pw-button-highlight)', color: 'var(--pw-accent)' }}>
                   <Heart className="w-6 h-6 fill-current" />
                 </div>
                 <div>
@@ -1141,7 +1263,7 @@ export function App() {
                 playlists={playlists}
                 onPlayTrack={handlePlayQueue}
                 onToggleLike={handleToggleLike}
-                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                onAddToPlaylist={handleAddToPlaylist}
               />
             </div>
           )}
@@ -1199,7 +1321,7 @@ export function App() {
                 <div>
                   <h1 className="text-2xl font-bold tracking-tight">{nav.name}</h1>
                   <p className="text-xs" style={{ color: 'var(--pw-text-secondary)' }}>
-                    {playlistTracks.length} tracks
+                    {playlistTracks.length} {playlistTracks.length === 1 ? 'track' : 'tracks'}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1235,13 +1357,7 @@ export function App() {
                 playlists={playlists}
                 onPlayTrack={handlePlayQueue}
                 onToggleLike={handleToggleLike}
-                onRemoveFromPlaylist={(tid) =>
-                  void musicApi.removeTrackFromPlaylist(nav.id, tid).then(async () => {
-                    const updated = await musicApi.listPlaylistTracks(nav.id);
-                    setPlaylistTracks(updated);
-                    await refreshLibrary();
-                  })
-                }
+                onRemoveFromPlaylist={handleRemoveFromPlaylist}
               />
             </div>
           )}
@@ -1270,12 +1386,12 @@ export function App() {
                 </div>
               </div>
               <TrackList
-                tracks={tracks.filter((t) => t.album === nav.album && t.artist === nav.artist)}
+                tracks={activeAlbumTracks}
                 currentTrackId={playback.currentTrack?.id}
                 playlists={playlists}
                 onPlayTrack={handlePlayQueue}
                 onToggleLike={handleToggleLike}
-                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                onAddToPlaylist={handleAddToPlaylist}
               />
             </div>
           )}
@@ -1299,12 +1415,12 @@ export function App() {
                 </div>
               </div>
               <TrackList
-                tracks={tracks.filter((t) => t.artist === nav.artist)}
+                tracks={activeArtistTracks}
                 currentTrackId={playback.currentTrack?.id}
                 playlists={playlists}
                 onPlayTrack={handlePlayQueue}
                 onToggleLike={handleToggleLike}
-                onAddToPlaylist={(pid, tid) => void musicApi.addTrackToPlaylist(pid, tid).then(refreshLibrary)}
+                onAddToPlaylist={handleAddToPlaylist}
               />
             </div>
           )}
@@ -1375,7 +1491,7 @@ export function App() {
                     className="pw-focus-ring px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                     style={{
                       background: settingsTab === id ? 'var(--pw-accent)' : 'var(--pw-surface-pill)',
-                      color: settingsTab === id ? '#ffffff' : 'var(--pw-text-secondary)',
+                      color: settingsTab === id ? 'var(--pw-on-accent)' : 'var(--pw-text-secondary)',
                     }}
                   >
                     <Icon className="w-3.5 h-3.5" />
@@ -1394,10 +1510,10 @@ export function App() {
                       onChange={(e) => void savePrefs({ ...prefs, theme: e.target.value as AppPreferences['theme'] })}
                       className="pw-glass-pill rounded-xl px-3 py-1.5 text-xs outline-none"
                     >
-                      <option value="soft-light-glass">Soft Light Dynamic Glass (Default)</option>
-                      <option value="light">Clean Light</option>
-                      <option value="dark">Dark Glass</option>
-                      <option value="amoled">AMOLED Glass</option>
+                      <option value="soft-light-glass">Rose Pearl Light</option>
+                      <option value="light">Rose Pearl Light · Clear</option>
+                      <option value="dark">Burgundy Rose Dark</option>
+                      <option value="amoled">Burgundy Rose · AMOLED</option>
                     </select>
                   </div>
                   <div className="flex items-center justify-between">
@@ -1498,6 +1614,7 @@ export function App() {
 
               {settingsTab === 'services' && (
                 <div className="space-y-4 max-w-4xl">
+                  <YouTubeKeySettings />
                   <div className="pw-glass-card rounded-3xl p-5 space-y-3 text-xs">
                     <h2 className="text-sm font-bold">Optional Authorized API Keys (Stored Locally)</h2>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1793,7 +1910,14 @@ export function App() {
       </div>
 
       <div className="px-3 pb-3">
-        <PlayerBar
+        {videoTitle ? <div className="pw-glass-card flex items-center gap-4 rounded-3xl px-6 py-4">
+          <div className="flex-1 min-w-0">
+            <strong className="block truncate">{videoTitle}</strong>
+            <span className="text-sm">YouTube · Use the video controls above</span>
+          </div>
+          <button className="pw-glass-pill rounded-full px-4 py-2 pw-focus-ring"
+            onClick={() => document.querySelector('iframe[title="YouTube video player"]')?.scrollIntoView({block:'center'})}>Show player</button>
+        </div> : <PlayerBar
           state={playback}
           queueOpen={queueOpen}
           eqOpen={eqOpen}
@@ -1823,7 +1947,7 @@ export function App() {
           }}
           onOpenFull={() => setFullOpen(true)}
           onToggleMini={() => setMiniMode(true)}
-        />
+        />}
       </div>
 
       <NowPlayingFull

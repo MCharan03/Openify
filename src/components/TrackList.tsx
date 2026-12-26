@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Heart, Play, Trash2 } from 'lucide-react';
 import { formatDuration } from '../services/api';
 import { ArtworkImg } from './ArtworkImg';
@@ -17,7 +18,7 @@ interface TrackListProps {
   onOpenArtist?: (artist: string) => void;
 }
 
-export function TrackList({
+export const TrackList = memo(function TrackList({
   tracks,
   currentTrackId,
   loading,
@@ -53,7 +54,7 @@ export function TrackList({
   }
 
   return (
-    <div className="w-full overflow-hidden">
+    <div className="pw-recording-list w-full overflow-hidden">
       <table className="w-full table-fixed text-left border-collapse">
         <thead>
           <tr
@@ -64,7 +65,7 @@ export function TrackList({
             <th className="py-2.5 px-2">Title</th>
             <th className="py-2.5 px-2 w-44 hidden md:table-cell">Album</th>
             <th className="py-2.5 px-2 w-24 hidden 2xl:table-cell">Source</th>
-            <th className="py-2.5 px-2 w-24 text-right">Time</th>
+            <th className="py-2.5 px-2 w-24 text-right" style={{ width: onAddToPlaylist && playlists?.length ? 232 : 134 }}>Time</th>
           </tr>
         </thead>
         <tbody className="text-sm">
@@ -72,7 +73,7 @@ export function TrackList({
             const isCurrent = track.id === currentTrackId;
             return (
               <tr
-                key={`${track.id}-${idx}`}
+                key={track.id}
                 onDoubleClick={() => onPlayTrack(tracks, idx)}
                 className="group rounded-2xl transition-colors cursor-pointer"
                 style={{
@@ -139,7 +140,7 @@ export function TrackList({
                             e.target.value = '';
                           }
                         }}
-                        className="pw-glass-pill rounded-full text-[11px] px-2 py-0.5 cursor-pointer outline-none"
+                        className="pw-glass-pill pw-focus-ring rounded-full text-xs px-2 py-1 cursor-pointer w-28"
                         style={{ color: 'var(--pw-text-secondary)' }}
                       >
                         <option value="">+ Playlist</option>
@@ -186,4 +187,4 @@ export function TrackList({
       </table>
     </div>
   );
-}
+});

@@ -64,9 +64,9 @@ export function ArtworkImg({
     return (
       <div
         className={`${className} flex items-center justify-center`}
-        style={{ background: 'var(--pw-surface-pill)', color: 'var(--pw-text-muted)' }}
+        style={{ background: 'radial-gradient(ellipse at 90% 18%, #D28B96, transparent 60%), linear-gradient(140deg,#A64C61,#421B29 66%,#1D1015)', color: '#F1DDE0' }}
       >
-        <Disc3 className={iconClassName} />
+        <Disc3 className={iconClassName} style={{width: '44%', height: '44%', opacity: 0.86}} strokeWidth={1.2} aria-hidden />
       </div>
     );
   }

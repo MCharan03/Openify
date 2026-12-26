@@ -160,6 +160,31 @@ pub struct RemoteTrackResult {
     pub availability: Option<String>,
     #[serde(default)]
     pub is_exact_recording: bool,
+    #[serde(default)]
+    pub playback_kind: Option<String>,
+    #[serde(default)]
+    pub rights_basis: Option<String>,
+    #[serde(default)]
+    pub provenance_url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteTrackResult;
+
+    #[test]
+    fn remote_track_ipc_accepts_results_without_new_evidence_fields() {
+        let json = r#"{
+            "sourceKind":"jamendo","externalId":"track-1","title":"Signal",
+            "artist":"Artist","album":null,"durationMs":1000,"artworkUrl":null,
+            "streamUrl":"https://example.test/audio","genre":null,"isStreamable":true,
+            "availability":"full_track","isExactRecording":false
+        }"#;
+        let result: RemoteTrackResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.playback_kind, None);
+        assert_eq!(result.rights_basis, None);
+        assert_eq!(result.provenance_url, None);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
